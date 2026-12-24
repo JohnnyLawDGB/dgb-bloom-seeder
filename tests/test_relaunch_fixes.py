@@ -535,3 +535,14 @@ async def test_every_kind_of_stall_keeps_known_peers_fresh(db, pins):
     assert (await cur.fetchone())[0] == 2
     cur = await db._db.execute("SELECT COUNT(*) FROM peer_attempts")
     assert (await cur.fetchone())[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_stall_keeps_a_peer_fresh_only_for_max_stall_hours_after_its_last_real_verification(db):
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    now = int(time.time())
+    await db.upsert_filter_peer("8.8.8.8", 12024, 0x44d, 70019, "/DigiByte:8.26.1/", now - 7 * 3600, relay=True)   # recent
+    await db.upsert_filter_peer("9.9.9.9", 12024, 0x44d, 70019, "/DigiByte:8.26.1/", now - 30 * 3600, relay=True)  # too old
+    await run_cycle(db, {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", b)})   # a tie: undecided
+    cur = await db._db.execute("SELECT ip FROM peers WHERE last_seen > ? ORDER BY ip", (now - 3600,))
+    assert [r[0] for r in await cur.fetchall()] == ["8.8.8.8"]

@@ -100,6 +100,7 @@ filter_check_depth: 6
 filter_check_count: 100
 max_tip_lag: 20
 ranking_max_per_netgroup: 2
+max_stall_hours: 24
 
 # Database
 db_path: "bloom_seeder.db"

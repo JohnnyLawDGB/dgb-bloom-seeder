@@ -67,6 +67,7 @@ class Config:
     filter_check_count: int = 100    # this many of them (BIP157 allows 2000)
     max_tip_lag: int = 20            # a peer more than this many blocks behind us is not handed out (~5 min)
     ranking_max_per_netgroup: int = 2  # peers from one /16 in an answer (relaunch review S3)
+    max_stall_hours: int = 24        # an undecided cycle keeps a peer fresh only this long after its last real verification
 
     db_path: str = "bloom_seeder.db"
     log_level: str = "INFO"

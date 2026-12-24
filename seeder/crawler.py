@@ -468,10 +468,14 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
         if not decided:
             # Undecided: take no side. Every known peer that proved an eligible header keeps its last_seen,
             # so /peers (peers seen in the last api_max_age_hours) cannot be emptied by a stall.
+            # Capped: only a peer whose last DECIDED verification is younger than max_stall_hours, so a
+            # forced stall can keep a peer served for at most that long after it was last really verified.
             now = int(time.time())
             for k in known_filter:
                 if proven.get(k) is not None:
-                    await storage._db.execute("UPDATE peers SET last_seen = ? WHERE ip = ? AND port = ?", (now, k[0], k[1]))
+                    await storage._db.execute(
+                        "UPDATE peers SET last_seen = ? WHERE ip = ? AND port = ? AND filter_validated_at >= ?",
+                        (now, k[0], k[1], now - config.max_stall_hours * 3600))
             await storage._db.commit()
 
     ts = int(time.time())

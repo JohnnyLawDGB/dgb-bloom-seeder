@@ -26,6 +26,9 @@ class Config:
     # Each entry: {ip: str, port: int, source: str (optional, operator-only metadata)}
     static_peers: list[dict] = field(default_factory=list)
 
+    # IPv4 addresses never contacted, never stored, never served (e.g. a compromised host).
+    denied_peers: list[str] = field(default_factory=list)
+
     api_port: int = 8025
     api_host: str = "127.0.0.1"  # behind nginx; never 0.0.0.0 (relaunch review S6)
     api_max_results: int = 25

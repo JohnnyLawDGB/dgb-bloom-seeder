@@ -78,8 +78,10 @@ def create_app(config: Config, storage: Storage) -> web.Application:
             longevity_weight=config.ranking_longevity_weight,
             inclusion_threshold=config.ranking_inclusion_threshold,
             max_age_hours=config.api_max_age_hours,
-            limit=config.api_max_results * 8,  # room for the filters below
+            limit=100_000,  # every eligible peer: the cap and the filters below must never under-fill
         )
+        denied = set(config.denied_peers)
+        peers = [p for p in peers if p["ip"] not in denied]
         if capability == "dandelion":
             peers = [p for p in peers if dandelion_ok(p)]
         peers = cap_per_netgroup(peers, config.ranking_max_per_netgroup)[:config.api_max_results]

@@ -12,6 +12,7 @@ from seeder.protocol import (
     make_message, parse_message_header, build_version_payload,
     parse_version_payload, build_verack, build_getaddr,
     build_getcfheaders, parse_addr_payload, parse_cfheaders_payload, final_filter_header,
+    gossip_peer_ok,
 )
 from seeder.node import node_reference
 from seeder.storage import Storage
@@ -28,7 +29,8 @@ async def resolve_seeds(seeds: list[str], port: int) -> list[tuple[str, int]]:
             infos = await loop.getaddrinfo(seed, None, family=socket.AF_INET)
             for info in infos:
                 ip = info[4][0]
-                peers.append((ip, port))
+                if gossip_peer_ok(ip, port, port):
+                    peers.append((ip, port))
         except Exception as e:
             log.warning("Failed to resolve %s: %s", seed, e)
     log.info("Resolved %d peers from %d DNS seeds", len(peers), len(seeds))
@@ -163,17 +165,30 @@ def agreed_headers(proven: dict, own: bytes | None) -> set:
     One node alone, or a tie, proves nothing."""
     if own is not None:
         return {k for k, h in proven.items() if h == own}
-    counts: dict[bytes, int] = {}
-    for h in proven.values():
+    # One vote per /16, so one operator with many addresses in one block counts once.
+    groups: dict[bytes, set] = {}
+    for (ip, _port), h in proven.items():
         if h is not None:
-            counts[h] = counts.get(h, 0) + 1
-    if not counts:
+            groups.setdefault(h, set()).add(".".join(ip.split(".")[:2]))
+    if not groups:
         return set()
-    ranked = sorted(counts.values(), reverse=True)
-    best = max(counts, key=counts.get)
-    if counts[best] < 2 or (len(ranked) > 1 and ranked[1] == ranked[0]):
+    ranked = sorted(((len(g), h) for h, g in groups.items()), reverse=True)
+    best_votes, best = ranked[0]
+    runner_up = ranked[1][0] if len(ranked) > 1 else 0
+    # At least two netgroups, and at least twice as many as any other answer: a close contest proves nothing.
+    if best_votes < 2 or best_votes < 2 * runner_up:
+        if runner_up:
+            log.warning("Filter headers disagree (%d vs %d netgroups): nobody verified this cycle", best_votes, runner_up)
         return set()
     return {k for k, h in proven.items() if h == best}
+
+
+async def purge_denied(config, storage):
+    """Remove every trace of a denied address (run at start)."""
+    for ip in config.denied_peers:
+        for table in ("peers", "all_peers", "peer_attempts", "peer_holds"):
+            await storage._db.execute(f"DELETE FROM {table} WHERE ip = ?", (ip,))
+    await storage._db.commit()
 
 
 HOLD_PROBE_UA = "/DGB-Bloom-Seeder-Hold:1.0/"
@@ -339,6 +354,11 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
     budget = max(0, config.crawl_max_peers - len(priority))
     normal = await storage.get_uncrawled_peers(limit=budget) if budget > 0 else []
     peers  = list(priority) + [p for p in normal if p not in priority]
+    # Checked where we connect, not only where addresses are parsed: only operator-pinned peers may use
+    # another port; nothing denied, nothing that is not a public address (review 2026-12-24).
+    denied = set(config.denied_peers)
+    peers = [(ip, port) for ip, port in peers
+             if ip not in denied and ((ip, port) in static_set or gossip_peer_ok(ip, port, config.dgb_port))]
 
     filter_found = 0
     total_checked = 0
@@ -372,32 +392,43 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
 
     ts = int(time.time())
     for (ip, port), result in results.items():
-        is_verified = (ip, port) in verified
-        if reference and ((ip, port) in known_filter or is_verified):
-            await storage.record_attempt(ip, port, success=is_verified, ts=ts)
-        if result is None:
-            continue
+        try:
+            is_verified = (ip, port) in verified
+            if reference and ((ip, port) in known_filter or is_verified):
+                await storage.record_attempt(ip, port, success=is_verified, ts=ts)
+            if result is None:
+                continue
 
-        # Explicit downgrade: a validated peer that stopped advertising the bit leaves the list now.
-        advertised_services = result["services"]
-        if (ip, port) in known_filter and not (advertised_services & NODE_COMPACT_FILTERS):
-            await storage.clear_validation(ip, port)
-            log.info("FILTER DOWNGRADED: %s:%d cleared validation (services=0x%x)",
-                     ip, port, advertised_services)
+            # A known peer that proved a DIFFERENT header than the agreed one leaves the list now.
+            proven_header = result.get("filter_header")
+            if (verified and (ip, port) in known_filter and not is_verified
+                    and proven_header is not None):
+                await storage.clear_validation(ip, port)
+                log.warning("FILTER DISPROVEN: %s:%d gave a header the others do not", ip, port)
 
-        if is_verified:
-            filter_found += 1
-            await storage.upsert_filter_peer(
-                ip, port, result["services"], result["protocol_version"],
-                result["user_agent"], ts, relay=result.get("relay"),
-            )
-            log.info("FILTER VERIFIED: %s:%d %s (services=0x%02x)",
-                     ip, port, result["user_agent"], result["services"])
+            # Explicit downgrade: a validated peer that stopped advertising the bit leaves the list now.
+            advertised_services = result["services"]
+            if (ip, port) in known_filter and not (advertised_services & NODE_COMPACT_FILTERS):
+                await storage.clear_validation(ip, port)
+                log.info("FILTER DOWNGRADED: %s:%d cleared validation (services=0x%x)",
+                         ip, port, advertised_services)
 
-        discovered = result.get("discovered_peers", [])
-        if discovered:
-            new_peers_discovered += len(discovered)
-            await storage.add_crawl_peers([(p["ip"], p["port"]) for p in discovered])
+            if is_verified:
+                filter_found += 1
+                await storage.upsert_filter_peer(
+                    ip, port, result["services"], result["protocol_version"],
+                    result["user_agent"], ts, relay=result.get("relay"),
+                )
+                log.info("FILTER VERIFIED: %s:%d %s (services=0x%02x)",
+                         ip, port, result["user_agent"], result["services"])
+
+            discovered = result.get("discovered_peers", [])
+            if discovered:
+                new_peers_discovered += len(discovered)
+                await storage.add_crawl_peers([(p["ip"], p["port"]) for p in discovered])
+        except Exception:
+            # One peer's answer can never stop the others, or the prune below.
+            log.exception("Could not process %s:%d", ip, port)
 
     pruned = await storage.prune(max_age_hours=config.prune_hours)
     pruned_attempts = await storage.prune_attempts(window_days=config.ranking_window_days)

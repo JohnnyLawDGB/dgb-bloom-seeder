@@ -102,7 +102,8 @@ def parse_version_payload(payload: bytes) -> dict:
     offset = 0
     protocol_version = struct.unpack_from("<i", payload, offset)[0]
     offset += 4
-    services = struct.unpack_from("<Q", payload, offset)[0]
+    # A 64-bit field, but SQLite stores 63 bits: the top bit is not a service that exists (review 2026-12-24).
+    services = struct.unpack_from("<Q", payload, offset)[0] & ((1 << 63) - 1)
     offset += 8
     timestamp = struct.unpack_from("<q", payload, offset)[0]
     offset += 8

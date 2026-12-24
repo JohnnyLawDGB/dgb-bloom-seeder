@@ -228,3 +228,100 @@ def test_shipped_config_trusts_no_old_server_and_binds_loopback():
     c = load_config("config.yaml")
     assert c.api_host == "127.0.0.1"
     assert all(p["ip"] != "134.199.198.90" for p in c.static_peers)
+
+
+# ---------- automated review of the first fix (2026-12-24) ----------
+
+def test_agreement_counts_one_vote_per_netgroup():
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    # three liars in ONE /16 do not outvote two honest nodes in two /16s
+    got = {("5.5.0.1", 12024): b, ("5.5.0.2", 12024): b, ("5.5.0.3", 12024): b,
+           ("1.1.1.1", 12024): a, ("2.2.2.2", 12024): a}
+    assert agreed_headers(got, own=None) == {("1.1.1.1", 12024), ("2.2.2.2", 12024)}
+    # two nodes of one /16 alone are one vote: nothing proven
+    assert agreed_headers({("5.5.0.1", 12024): a, ("5.5.0.2", 12024): a}, own=None) == set()
+    # a close contest (2 netgroups against 1... no: against 2) proves nothing
+    assert agreed_headers({("1.1.1.1", 12024): a, ("2.2.2.2", 12024): a,
+                           ("3.3.3.3", 12024): b, ("4.4.4.4", 12024): b}, own=None) == set()
+
+
+def test_parse_version_drops_impossible_services():
+    from seeder.protocol import build_version_payload, parse_version_payload
+    p = bytearray(build_version_payload(services=0x449))
+    p[4:12] = (2 ** 63 + 0x40).to_bytes(8, "little")
+    assert parse_version_payload(bytes(p))["services"] == 0x40   # only bits that exist are kept
+
+
+@pytest.mark.asyncio
+async def test_one_bad_result_does_not_stop_the_others(db):
+    a = b"\xaa" * 32
+    bad = result("7.7.7.7", a)
+    bad["services"] = 2 ** 64 - 1          # as if a parser let it through
+    v = await run_cycle(db, {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", a), "7.7.7.7": bad})
+    assert {("8.8.8.8", 12024), ("9.9.9.9", 12024)} <= v
+
+
+@pytest.mark.asyncio
+async def test_a_known_peer_with_the_wrong_header_is_dropped_at_once(db):
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    await db.upsert_filter_peer("7.7.7.7", 12024, 0x44d, 70019, "/DigiByte:8.26.1/", int(time.time()), relay=True)
+    v = await run_cycle(db, {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", a), "7.7.7.7": result("7.7.7.7", b)})
+    assert ("7.7.7.7", 12024) not in v
+
+
+@pytest.mark.asyncio
+async def test_denied_and_non_public_peers_are_never_contacted(db):
+    seen = []
+    c = cfg()
+    c.denied_peers = ["134.199.198.90"]
+    await db.add_crawl_peers([("134.199.198.90", 12024), ("172.20.0.1", 12024), ("8.8.8.8", 22), ("8.8.8.8", 12024)])
+
+    async def fake(ip, port, magic, timeout, reference=None, **kw):
+        seen.append((ip, port))
+        return None
+
+    with patch("seeder.crawler.handshake_peer", new=AsyncMock(side_effect=fake)), \
+         patch("seeder.crawler.node_reference", new=AsyncMock(return_value=REF)):
+        await crawl_cycle(c, db)
+    assert seen == [("8.8.8.8", 12024)]
+
+
+@pytest.mark.asyncio
+async def test_denied_peer_is_purged_and_never_served(db):
+    from seeder.crawler import purge_denied
+    await _seed(db, "134.199.198.90")
+    await _seed(db, "8.8.8.8")
+    c = Config()
+    c.denied_peers = ["134.199.198.90"]
+    await purge_denied(c, db)
+    cur = await db._db.execute("SELECT COUNT(*) FROM peers WHERE ip = '134.199.198.90'")
+    assert (await cur.fetchone())[0] == 0
+    client = TestClient(TestServer(create_app(c, db)))
+    await client.start_server()
+    try:
+        ips = [p["ip"] for p in (await (await client.get("/peers")).json())["peers"]]
+        assert ips == ["8.8.8.8"]
+    finally:
+        await client.close()
+
+
+def test_shipped_config_denies_the_old_server():
+    assert "134.199.198.90" in load_config("config.yaml").denied_peers
+
+
+@pytest.mark.asyncio
+async def test_netgroup_cap_does_not_underfill(db):
+    # 30 good peers in one /16 rank first; 3 in other /16s must still be served
+    for i in range(30):
+        await _seed(db, f"5.5.{i}.1")
+    for ip in ["1.1.1.1", "2.2.2.2", "3.3.3.3"]:
+        await _seed(db, ip)
+    c = Config()
+    c.api_max_results = 5
+    client = TestClient(TestServer(create_app(c, db)))
+    await client.start_server()
+    try:
+        ips = [p["ip"] for p in (await (await client.get("/peers")).json())["peers"]]
+        assert len(ips) == 5 and sum(ip.startswith("5.5.") for ip in ips) == 2
+    finally:
+        await client.close()

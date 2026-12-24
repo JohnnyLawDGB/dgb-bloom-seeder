@@ -157,6 +157,9 @@ async def handshake_peer(
             pass
 
 
+MIN_PIN_QUORUM = 3  # agreeing pinned /16s needed for an authoritative decision
+
+
 def _netgroup(ip: str) -> str:
     return ".".join(ip.split(".")[:2])
 
@@ -165,47 +168,73 @@ def decide_headers(proven: dict, own: bytes | None, pinned=frozenset()) -> tuple
     """(the peers that proved the right filter header, or None if undecided; whether the decision is authoritative).
 
     1. Our node's own header, when it keeps a filter index: authoritative.
-    2. Else the pinned peers, when pinned peers from at least two /16s answered: the header of a strict
-       majority of those /16s wins, whatever unpinned nodes say (they cannot force a stalemate). Authoritative.
-       No strict majority among them: undecided.
-    3. Else (too few pinned answers) a vote of everyone, one vote per /16: at least two /16s and twice any
-       other answer, and not against the one pinned peer that answered. Never authoritative.
+    2. Else, when pinned peers from at least two /16s answered: the header of a strict majority of those
+       /16s wins, unless the crowd vote (3.) decided a different header: then undecided. Authoritative only
+       with max(MIN_PIN_QUORUM, a majority of the configured pinned /16s) agreeing. No strict majority: undecided.
+    3. Else (one pinned answer or none) a vote of everyone, one vote per /16: at least two /16s and twice
+       any other answer, and not against the one pinned peer that answered. Never authoritative.
     Only an authoritative decision may drop a peer that proved a different header."""
     if own is not None:
         return {k for k, h in proven.items() if h == own}, True
+    best, answered, agreeing = pinned_majority(proven, pinned)
+    configured = len({_netgroup(ip) for ip, _port in pinned})
+    crowd = _crowd_vote(proven)
+
+    if answered >= 2:
+        if best is None:
+            log.warning("Pinned peers disagree about the filter header: undecided this cycle")
+            return None, False
+        quorum = max(MIN_PIN_QUORUM, configured // 2 + 1)
+        if agreeing >= quorum:
+            # A full pinned quorum is the authority: unpinned votes cannot veto it.
+            if crowd is not None and crowd != best:
+                log.warning("The crowd's filter header contradicts a full pinned quorum: the pins decide")
+            return {k for k, h in proven.items() if h == best}, True
+        if crowd is not None and crowd != best:
+            # Below the quorum neither side wins a contradiction: undecided (crawl_cycle keeps the matching
+            # known peers fresh, so a stall cannot empty the served list).
+            log.warning("The crowd's filter header contradicts the pinned majority: undecided this cycle")
+            return None, False
+        return {k for k, h in proven.items() if h == best}, False
+    if crowd is None:
+        return None, False
+    if answered == 1 and best != crowd:
+        log.warning("The most common filter header is not the one the pinned peer gave: undecided this cycle")
+        return None, False
+    return {k for k, h in proven.items() if h == crowd}, False
+
+
+def pinned_majority(proven: dict, pinned) -> tuple[bytes | None, int, int]:
+    """(the header of a strict majority of the pinned /16s that answered, or None; how many pinned /16s
+    answered; how many agree with it). With one pinned answer, that answer is returned."""
     pin_groups: dict[bytes, set] = {}
     for k, h in proven.items():
         if k in pinned and h is not None:
             pin_groups.setdefault(h, set()).add(_netgroup(k[0]))
     answered = len(set().union(*pin_groups.values())) if pin_groups else 0
-    configured = len({_netgroup(ip) for ip, _port in pinned})
-    if answered >= 2:
-        best = max(pin_groups, key=lambda h: len(pin_groups[h]))
-        if 2 * len(pin_groups[best]) <= answered:
-            log.warning("Pinned peers disagree about the filter header: undecided this cycle")
-            return None, False
-        # Authority needs a majority of ALL pinned /16s, not just of those that answered: two pins left
-        # standing must not decide alone. Below that quorum the plain vote below applies (never authoritative).
-        if 2 * len(pin_groups[best]) > configured:
-            return {k for k, h in proven.items() if h == best}, True
+    if not answered:
+        return None, 0, 0
+    best = max(pin_groups, key=lambda h: len(pin_groups[h]))
+    if answered >= 2 and 2 * len(pin_groups[best]) <= answered:
+        return None, answered, 0
+    return best, answered, len(pin_groups[best])
+
+def _crowd_vote(proven: dict) -> bytes | None:
+    """One vote per /16 among everyone: the header with at least two /16s and twice any other, else None."""
     groups: dict[bytes, set] = {}
     for (ip, _port), h in proven.items():
         if h is not None:
             groups.setdefault(h, set()).add(_netgroup(ip))
     if not groups:
-        return None, False
+        return None
     ranked = sorted(((len(g), h) for h, g in groups.items()), reverse=True)
     best_votes, best = ranked[0]
     runner_up = ranked[1][0] if len(ranked) > 1 else 0
     if best_votes < 2 or best_votes < 2 * runner_up:
         if runner_up:
-            log.warning("Filter headers disagree (%d vs %d netgroups): undecided this cycle", best_votes, runner_up)
-        return None, False
-    if pin_groups and best not in pin_groups:
-        log.warning("The most common filter header is not the one the pinned peer gave: undecided this cycle")
-        return None, False
-    return {k for k, h in proven.items() if h == best}, False
-
+            log.warning("Filter headers disagree (%d vs %d netgroups)", best_votes, runner_up)
+        return None
+    return best
 
 def agreed_headers(proven: dict, own: bytes | None, pinned=frozenset()) -> set | None:
     return decide_headers(proven, own, pinned)[0]
@@ -426,6 +455,7 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
     verified: set[tuple[str, int]] = set()
     decided = False
     authoritative = False
+    proven: dict = {}
     if reference:
         proven = {}
         for k, r in results.items():
@@ -435,13 +465,31 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
         agreed, authoritative = decide_headers(proven, reference.get("own_header"), pinned=static_set)
         decided = agreed is not None
         verified = agreed or set()
+        if not decided:
+            # Undecided: take no side. Every known peer that proved an eligible header keeps its last_seen,
+            # so /peers (peers seen in the last api_max_age_hours) cannot be emptied by a stall.
+            # Capped: only a peer whose last DECIDED verification is younger than max_stall_hours, so a
+            # forced stall can keep a peer served for at most that long after it was last really verified.
+            now = int(time.time())
+            for k in known_filter:
+                if proven.get(k) is not None:
+                    await storage._db.execute(
+                        "UPDATE peers SET last_seen = ? WHERE ip = ? AND port = ? AND filter_validated_at >= ?",
+                        (now, k[0], k[1], now - config.max_stall_hours * 3600))
+            await storage._db.commit()
 
     ts = int(time.time())
     for (ip, port), result in results.items():
         try:
             is_verified = (ip, port) in verified
-            # Undecided (no node, or a contest) is like no answer at all: nobody is up or down.
-            if decided and ((ip, port) in known_filter or is_verified):
+            # Undecided (no node, or a contest) is like no answer at all: nobody is up or down. On a decision
+            # that is not authoritative, a peer that proved a DIFFERENT header takes no failed attempt either:
+            # only an authoritative decision may count that against it. Not answering always counts.
+            # A DIFFERENT header counts against a peer only on an authoritative decision (our node, or a full
+            # pinned quorum). Judged on the header that passed the services and tip checks (proven), so a
+            # lagging, silent or non-filter peer always counts.
+            disagreed = proven.get((ip, port)) is not None and not is_verified
+            if decided and ((ip, port) in known_filter or is_verified) and (authoritative or not disagreed):
                 await storage.record_attempt(ip, port, success=is_verified, ts=ts)
             if result is None:
                 continue

@@ -326,8 +326,7 @@ def test_pinned_peers_anchor_the_vote():
     many_new = {(f"{i}.{i}.1.1", 12024): b for i in range(20, 30)}       # 10 fresh /16s say b
     pinned = {("1.1.1.1", 12024): a, ("2.2.2.2", 12024): a}             # two pinned /16s say a
     # the pinned majority decides, however many new nodes disagree (they cannot force a stalemate)
-    v, auth = decide_headers({**many_new, **pinned}, own=None, pinned=set(pinned))
-    assert v == set(pinned) and auth is False   # selects, but two pins may not drop anyone (quorum is 3)
+    assert decide_headers({**many_new, **pinned}, own=None, pinned=set(pinned)) == (None, False)  # contradiction
     # pinned peers split evenly: undecided
     split = {("1.1.1.1", 12024): a, ("2.2.2.2", 12024): b}
     assert decide_headers({**split, ("3.3.3.3", 12024): a}, own=None, pinned=set(split)) == (None, False)
@@ -346,22 +345,39 @@ def test_authority_needs_three_agreeing_pins_and_dead_pins_do_not_block_it():
     a, b = b"\xaa" * 32, b"\xbb" * 32
     pins = {(f"{i}.1.1.1", 12024) for i in range(1, 17)}           # sixteen pinned /16s, most of them down
     many_new = {(f"{i}.{i}.1.1", 12024): b for i in range(40, 50)}
-    # two pins agree: they select, the crowd cannot override, but they may not drop anyone
+    # two or three pins against a crowd: a contradiction, undecided
     two = {("1.1.1.1", 12024): a, ("2.1.1.1", 12024): a}
-    v, auth = decide_headers({**two, **many_new}, own=None, pinned=pins)
-    assert v == set(two) and auth is False
-    # three agree, thirteen down: authoritative
-    three = {**two, ("3.1.1.1", 12024): a}
-    assert decide_headers({**three, **many_new}, own=None, pinned=pins) == (set(three), True)
+    assert decide_headers({**two, **many_new}, own=None, pinned=pins) == (None, False)
+    # nine of sixteen agree and nobody contradicts: authoritative (9 > 16 // 2)
+    nine = {(f"{i}.1.1.1", 12024): a for i in range(1, 10)}
+    assert decide_headers(nine, own=None, pinned=pins) == (set(nine), True)
 
 
-def test_pins_a_a_b_and_a_crowd_of_b_still_select_a():
+def test_pins_a_a_b_and_a_crowd_of_b_is_undecided():
     a, b = b"\xaa" * 32, b"\xbb" * 32
     pins = {(f"{i}.1.1.1", 12024) for i in range(1, 7)}
     got = {("1.1.1.1", 12024): a, ("2.1.1.1", 12024): a, ("3.1.1.1", 12024): b,
            **{(f"{i}.{i}.1.1", 12024): b for i in range(40, 50)}}
-    v, auth = decide_headers(got, own=None, pinned=pins)
-    assert v == {("1.1.1.1", 12024), ("2.1.1.1", 12024)} and auth is False
+    assert decide_headers(got, own=None, pinned=pins) == (None, False)   # neither the pins nor the crowd
+
+
+def test_authority_scales_with_the_configured_pins():
+    a = b"\xaa" * 32
+    pins = {(f"{i}.1.1.1", 12024) for i in range(1, 11)}           # ten pinned /16s: a majority is 6
+    five = {(f"{i}.1.1.1", 12024): a for i in range(1, 6)}
+    assert decide_headers(five, own=None, pinned=pins) == (set(five), False)
+    six = {(f"{i}.1.1.1", 12024): a for i in range(1, 7)}
+    assert decide_headers(six, own=None, pinned=pins) == (set(six), True)
+
+
+@pytest.mark.asyncio
+async def test_non_authoritative_decision_gives_no_failed_attempt_to_a_disagreeing_peer(db):
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    await db.upsert_filter_peer("7.7.7.7", 12024, 0x44d, 70019, "/DigiByte:8.26.1/", int(time.time()), relay=True)
+    await run_cycle(db, {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", a), "1.0.0.1": result("1.0.0.1", a),
+                         "7.7.7.7": result("7.7.7.7", b)})
+    cur = await db._db.execute("SELECT COUNT(*) FROM peer_attempts WHERE ip='7.7.7.7'")
+    assert (await cur.fetchone())[0] == 0
 
 
 @pytest.mark.asyncio
@@ -414,7 +430,7 @@ async def test_peer_votes_alone_never_clear_an_established_peer(db):
     v = await run_cycle(db, {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", a), "7.7.7.7": result("7.7.7.7", b)})
     assert ("7.7.7.7", 12024) in v       # kept: only our own node's header may clear it
     cur = await db._db.execute("SELECT success FROM peer_attempts WHERE ip='7.7.7.7'")
-    assert [r[0] for r in await cur.fetchall()] == [0]   # but it took a failed attempt
+    assert [r[0] for r in await cur.fetchall()] == []    # and on a plain vote not even a failed attempt
 
 
 @pytest.mark.asyncio

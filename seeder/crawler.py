@@ -157,34 +157,54 @@ async def handshake_peer(
             pass
 
 
-def agreed_headers(proven: dict, own: bytes | None, pinned: frozenset | set = frozenset()) -> set | None:
-    """Which peers proved the right filter header (relaunch review S1), or None when it is not decided.
+def _netgroup(ip: str) -> str:
+    return ".".join(ip.split(".")[:2])
 
-    With our node's own header: exactly those that match it (always decided). Without one: the
-    header with the most /16s, if it has at least two and twice any other answer, and, when a
-    pinned peer gave a header, one that a pinned peer gave. Anything else is undecided: one node
-    alone, a close contest, or fresh nodes outvoting every pinned one. Undecided is not "failed"."""
+
+def decide_headers(proven: dict, own: bytes | None, pinned=frozenset()) -> tuple[set | None, bool]:
+    """(the peers that proved the right filter header, or None if undecided; whether the decision is authoritative).
+
+    1. Our node's own header, when it keeps a filter index: authoritative.
+    2. Else the pinned peers, when pinned peers from at least two /16s answered: the header of a strict
+       majority of those /16s wins, whatever unpinned nodes say (they cannot force a stalemate). Authoritative.
+       No strict majority among them: undecided.
+    3. Else (too few pinned answers) a vote of everyone, one vote per /16: at least two /16s and twice any
+       other answer, and not against the one pinned peer that answered. Never authoritative.
+    Only an authoritative decision may drop a peer that proved a different header."""
     if own is not None:
-        return {k for k, h in proven.items() if h == own}
-    # One vote per /16, so one operator with many addresses in one block counts once.
+        return {k for k, h in proven.items() if h == own}, True
+    pin_groups: dict[bytes, set] = {}
+    for k, h in proven.items():
+        if k in pinned and h is not None:
+            pin_groups.setdefault(h, set()).add(_netgroup(k[0]))
+    answered = len(set().union(*pin_groups.values())) if pin_groups else 0
+    if answered >= 2:
+        best = max(pin_groups, key=lambda h: len(pin_groups[h]))
+        if 2 * len(pin_groups[best]) > answered:
+            return {k for k, h in proven.items() if h == best}, True
+        log.warning("Pinned peers disagree about the filter header: undecided this cycle")
+        return None, False
     groups: dict[bytes, set] = {}
     for (ip, _port), h in proven.items():
         if h is not None:
-            groups.setdefault(h, set()).add(".".join(ip.split(".")[:2]))
+            groups.setdefault(h, set()).add(_netgroup(ip))
     if not groups:
-        return None
+        return None, False
     ranked = sorted(((len(g), h) for h, g in groups.items()), reverse=True)
     best_votes, best = ranked[0]
     runner_up = ranked[1][0] if len(ranked) > 1 else 0
     if best_votes < 2 or best_votes < 2 * runner_up:
         if runner_up:
             log.warning("Filter headers disagree (%d vs %d netgroups): undecided this cycle", best_votes, runner_up)
-        return None
-    anchors = {h for k, h in proven.items() if k in pinned and h is not None}
-    if anchors and best not in anchors:
-        log.warning("The most common filter header is one no pinned peer gave: undecided this cycle")
-        return None
-    return {k for k, h in proven.items() if h == best}
+        return None, False
+    if pin_groups and best not in pin_groups:
+        log.warning("The most common filter header is not the one the pinned peer gave: undecided this cycle")
+        return None, False
+    return {k for k, h in proven.items() if h == best}, False
+
+
+def agreed_headers(proven: dict, own: bytes | None, pinned=frozenset()) -> set | None:
+    return decide_headers(proven, own, pinned)[0]
 
 
 async def purge_denied(config, storage):
@@ -358,7 +378,11 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
     # discovery.
     known_filter = await storage.get_validated_peer_set()
     static_set   = {(p["ip"], p["port"]) for p in config.static_peers}
-    priority     = known_filter | static_set
+    # Peers we once verified (a row in peers, validated or dropped) are checked every cycle too, so a
+    # dropped one comes back the first cycle it matches again (until prune removes it).
+    cur = await storage._db.execute("SELECT ip, port FROM peers")
+    once_verified = {(r[0], r[1]) for r in await cur.fetchall()}
+    priority     = known_filter | static_set | once_verified
 
     # Priority peers always get crawled this cycle, taking budget from the queue.
     budget = max(0, config.crawl_max_peers - len(priority))
@@ -397,13 +421,14 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
 
     verified: set[tuple[str, int]] = set()
     decided = False
+    authoritative = False
     if reference:
         proven = {}
         for k, r in results.items():
             ok = (r is not None and r["services"] & NODE_COMPACT_FILTERS
                   and r.get("start_height", 0) >= reference["height"] - config.max_tip_lag)
             proven[k] = r.get("filter_header") if ok else None
-        agreed = agreed_headers(proven, reference.get("own_header"), pinned=static_set)
+        agreed, authoritative = decide_headers(proven, reference.get("own_header"), pinned=static_set)
         decided = agreed is not None
         verified = agreed or set()
 
@@ -417,10 +442,11 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
             if result is None:
                 continue
 
-            # A known peer that proved a DIFFERENT header leaves the list at once only when our own
-            # node's header says so; on peer votes alone it just takes the failed attempt above.
+            # A known peer that proved a DIFFERENT header leaves the list at once, but only on an
+            # authoritative decision (our node, or the pinned majority); on a plain vote it just takes
+            # the failed attempt above. Reversible: it is verified again the first time it matches.
             proven_header = result.get("filter_header")
-            if (reference and reference.get("own_header") is not None and (ip, port) in known_filter
+            if (authoritative and (ip, port) in known_filter
                     and not is_verified and proven_header is not None):
                 await storage.clear_validation(ip, port)
                 log.warning("FILTER DISPROVEN: %s:%d gave a header the others do not", ip, port)
@@ -449,7 +475,8 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
             # One peer's answer can never stop the others, or the prune below.
             log.exception("Could not process %s:%d", ip, port)
 
-    pruned = await storage.prune(max_age_hours=config.prune_hours)
+    # An undecided cycle prunes nothing: a forced stalemate must not empty the database.
+    pruned = await storage.prune(max_age_hours=config.prune_hours) if decided else 0
     pruned_attempts = await storage.prune_attempts(window_days=config.ranking_window_days)
 
     elapsed = time.time() - start

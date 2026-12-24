@@ -18,7 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from seeder.api import create_app, cap_per_netgroup, dandelion_ok
 from seeder.config import Config, load_config
-from seeder.crawler import crawl_cycle, agreed_headers
+from seeder.crawler import crawl_cycle, agreed_headers, decide_headers
 from seeder.protocol import (
     NODE_NETWORK, NODE_COMPACT_FILTERS, encode_varint, parse_cfheaders_payload,
     final_filter_header, gossip_peer_ok, parse_addr_payload,
@@ -324,13 +324,54 @@ async def test_netgroup_cap_does_not_underfill(db):
 def test_pinned_peers_anchor_the_vote():
     a, b = b"\xaa" * 32, b"\xbb" * 32
     many_new = {(f"{i}.{i}.1.1", 12024): b for i in range(20, 30)}       # 10 fresh /16s say b
-    pinned = {("1.1.1.1", 12024): a, ("2.2.2.2", 12024): a}             # the pinned nodes say a
-    got = {**many_new, **pinned}
-    # outvoted but anchored: a header no pinned node gave cannot win; undecided
-    assert agreed_headers(got, own=None, pinned=set(pinned)) is None
-    # the pinned header wins when it also has the majority
-    got2 = {**pinned, ("3.3.3.3", 12024): a, ("9.9.9.9", 12024): b}
-    assert agreed_headers(got2, own=None, pinned=set(pinned)) == {("1.1.1.1", 12024), ("2.2.2.2", 12024), ("3.3.3.3", 12024)}
+    pinned = {("1.1.1.1", 12024): a, ("2.2.2.2", 12024): a}             # two pinned /16s say a
+    # the pinned majority decides, however many new nodes disagree (they cannot force a stalemate)
+    v, auth = decide_headers({**many_new, **pinned}, own=None, pinned=set(pinned))
+    assert v == set(pinned) and auth is True
+    # pinned peers split evenly: undecided
+    split = {("1.1.1.1", 12024): a, ("2.2.2.2", 12024): b}
+    assert decide_headers({**split, ("3.3.3.3", 12024): a}, own=None, pinned=set(split)) == (None, False)
+    # only ONE pinned peer answered: the plain vote, which may not go against it, and is never authoritative
+    one = {("1.1.1.1", 12024): a}
+    assert decide_headers({**one, **many_new}, own=None, pinned={("1.1.1.1", 12024), ("2.2.2.2", 12024)}) == (None, False)
+    v, auth = decide_headers({**one, ("3.3.3.3", 12024): a, ("5.5.5.5", 12024): a, ("4.4.4.4", 12024): b,
+                              ("6.6.6.6", 12024): b}, own=None, pinned={("1.1.1.1", 12024)})
+    assert v is None   # 3 against 2 is not twice
+    v, auth = decide_headers({**one, ("3.3.3.3", 12024): a, ("5.5.5.5", 12024): a, ("4.4.4.4", 12024): b},
+                             own=None, pinned={("1.1.1.1", 12024)})
+    assert v == {("1.1.1.1", 12024), ("3.3.3.3", 12024), ("5.5.5.5", 12024)} and auth is False
+
+
+@pytest.mark.asyncio
+async def test_pinned_majority_drops_a_disproven_peer_and_takes_it_back_when_it_matches(db):
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    await db.upsert_filter_peer("7.7.7.7", 12024, 0x44d, 70019, "/DigiByte:8.26.1/", int(time.time()), relay=True)
+    c = cfg()
+    c.static_peers = [{"ip": "8.8.8.8", "port": 12024}, {"ip": "9.9.9.9", "port": 12024}]
+
+    async def cycle(header_of_7):
+        res = {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", a), "7.7.7.7": result("7.7.7.7", header_of_7)}
+        for ip in res:
+            await db.add_crawl_peers([(ip, 12024)])
+        async def fake(ip, port, magic, timeout, reference=None, **kw):
+            return res[ip]
+        with patch("seeder.crawler.handshake_peer", new=AsyncMock(side_effect=fake)), \
+             patch("seeder.crawler.node_reference", new=AsyncMock(return_value=REF)):
+            await crawl_cycle(c, db)
+        return await db.get_validated_peer_set()
+
+    assert ("7.7.7.7", 12024) not in await cycle(b)
+    assert ("7.7.7.7", 12024) in await cycle(a)
+
+
+@pytest.mark.asyncio
+async def test_undecided_cycle_prunes_nothing(db):
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    old = int(time.time()) - 3 * 86400
+    await db.upsert_filter_peer("6.6.6.6", 12024, 0x44d, 70019, "/DigiByte:8.26.1/", old, relay=True)
+    await run_cycle(db, {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", b), "6.6.6.6": None})
+    cur = await db._db.execute("SELECT COUNT(*) FROM peers WHERE ip = '6.6.6.6'")
+    assert (await cur.fetchone())[0] == 1
 
 
 @pytest.mark.asyncio

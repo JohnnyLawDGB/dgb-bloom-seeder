@@ -11,8 +11,10 @@ from seeder.protocol import (
     HEADER_SIZE, NODE_COMPACT_FILTERS,
     make_message, parse_message_header, build_version_payload,
     parse_version_payload, build_verack, build_getaddr,
-    build_getcfheaders, parse_addr_payload,
+    build_getcfheaders, parse_addr_payload, parse_cfheaders_payload, final_filter_header,
+    gossip_peer_ok,
 )
+from seeder.node import node_reference
 from seeder.storage import Storage
 
 log = logging.getLogger("crawler")
@@ -27,18 +29,44 @@ async def resolve_seeds(seeds: list[str], port: int) -> list[tuple[str, int]]:
             infos = await loop.getaddrinfo(seed, None, family=socket.AF_INET)
             for info in infos:
                 ip = info[4][0]
-                peers.append((ip, port))
+                if gossip_peer_ok(ip, port, port):
+                    peers.append((ip, port))
         except Exception as e:
             log.warning("Failed to resolve %s: %s", seed, e)
     log.info("Resolved %d peers from %d DNS seeds", len(peers), len(seeds))
     return peers
 
 
+async def _read_cfheaders(reader, writer, magic, reference, timeout=5.0):
+    """Wait for the cfheaders answer to our getcfheaders; answer pings meanwhile. The header it proves, or None."""
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        header = await asyncio.wait_for(reader.readexactly(HEADER_SIZE), timeout=remaining)
+        cmd, plen, _ = parse_message_header(header)
+        if plen > 100_000:
+            return None
+        body = await asyncio.wait_for(reader.readexactly(plen), timeout=max(0.1, remaining)) if plen else b""
+        if cmd == "ping":
+            writer.write(make_message(magic, "pong", body[:8]))
+            await writer.drain()
+        elif cmd == "cfheaders":
+            p = parse_cfheaders_payload(body)
+            if (p is None or p["filter_type"] != 0 or p["stop_hash"] != reference["stop_hash"]
+                    or len(p["hashes"]) != reference["count"]):
+                return None
+            return final_filter_header(p["prev_header"], p["hashes"])
+
+
 async def handshake_peer(
-    ip: str, port: int, magic: bytes, timeout: int = 5
+    ip: str, port: int, magic: bytes, timeout: int = 5, reference: dict | None = None, dgb_port: int = 12024
 ) -> dict | None:
     """Connect to a peer, perform version handshake, request addrs.
-    Returns peer info dict or None on failure."""
+    Returns peer info dict or None on failure. With a reference from our node and the
+    compact-filter bit advertised, also asks for real filter headers: info["filter_header"]
+    is the header they prove, or None. Whether that counts is decided in crawl_cycle."""
     try:
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(ip, port), timeout=timeout
@@ -71,31 +99,24 @@ async def handshake_peer(
         writer.write(build_verack(magic))
         await writer.drain()
 
-        # Try to read their verack, then verify compact-filter support
+        # Read their verack, then ask for real filter headers (relaunch review S1). Advertising
+        # the bit, staying quiet or sending anything else proves nothing.
         addrs = []
-        filter_verified = False
+        filter_header = None
         try:
-            # Read verack
             header = await asyncio.wait_for(reader.readexactly(HEADER_SIZE), timeout=2)
             cmd, plen, _ = parse_message_header(header)
             if plen > 0:
                 await asyncio.wait_for(reader.readexactly(plen), timeout=2)
 
-            # If peer advertises NODE_COMPACT_FILTERS, verify with a getcfheaders round-trip.
-            # A peer that doesn't actually support BIP 157 will disconnect on this message.
-            if info["services"] & NODE_COMPACT_FILTERS:
-                writer.write(build_getcfheaders(magic))
+            if reference and info["services"] & NODE_COMPACT_FILTERS:
+                start = reference["check_height"] - reference["count"] + 1
+                writer.write(build_getcfheaders(magic, 0, start, reference["stop_hash"]))
                 await writer.drain()
                 try:
-                    header = await asyncio.wait_for(reader.readexactly(HEADER_SIZE), timeout=2)
-                    cmd, plen, _ = parse_message_header(header)
-                    if plen > 0 and plen < 100_000:
-                        await asyncio.wait_for(reader.readexactly(plen), timeout=2)
-                    filter_verified = True
-                except asyncio.TimeoutError:
-                    filter_verified = True
-                except (asyncio.IncompleteReadError, ConnectionError):
-                    filter_verified = False
+                    filter_header = await _read_cfheaders(reader, writer, magic, reference)
+                except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+                    filter_header = None
 
             # Send getaddr to discover more peers
             try:
@@ -113,7 +134,7 @@ async def handshake_peer(
                     elif plen > 0:
                         break
                     if cmd == "addr" and body:
-                        addrs = parse_addr_payload(body)
+                        addrs = parse_addr_payload(body, dgb_port)
                         break
             except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
                 pass  # addr collection is best-effort
@@ -122,7 +143,7 @@ async def handshake_peer(
             pass
 
         info["discovered_peers"] = addrs
-        info["filter_verified"] = filter_verified
+        info["filter_header"] = filter_header
         return info
 
     except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, Exception) as e:
@@ -134,6 +155,74 @@ async def handshake_peer(
             await writer.wait_closed()
         except Exception:
             pass
+
+
+def _netgroup(ip: str) -> str:
+    return ".".join(ip.split(".")[:2])
+
+
+def decide_headers(proven: dict, own: bytes | None, pinned=frozenset()) -> tuple[set | None, bool]:
+    """(the peers that proved the right filter header, or None if undecided; whether the decision is authoritative).
+
+    1. Our node's own header, when it keeps a filter index: authoritative.
+    2. Else the pinned peers, when pinned peers from at least two /16s answered: the header of a strict
+       majority of those /16s wins, whatever unpinned nodes say (they cannot force a stalemate). Authoritative.
+       No strict majority among them: undecided.
+    3. Else (too few pinned answers) a vote of everyone, one vote per /16: at least two /16s and twice any
+       other answer, and not against the one pinned peer that answered. Never authoritative.
+    Only an authoritative decision may drop a peer that proved a different header."""
+    if own is not None:
+        return {k for k, h in proven.items() if h == own}, True
+    pin_groups: dict[bytes, set] = {}
+    for k, h in proven.items():
+        if k in pinned and h is not None:
+            pin_groups.setdefault(h, set()).add(_netgroup(k[0]))
+    answered = len(set().union(*pin_groups.values())) if pin_groups else 0
+    configured = len({_netgroup(ip) for ip, _port in pinned})
+    if answered >= 2:
+        best = max(pin_groups, key=lambda h: len(pin_groups[h]))
+        if 2 * len(pin_groups[best]) <= answered:
+            log.warning("Pinned peers disagree about the filter header: undecided this cycle")
+            return None, False
+        # Authority needs a majority of ALL pinned /16s, not just of those that answered: two pins left
+        # standing must not decide alone. Below that quorum the plain vote below applies (never authoritative).
+        if 2 * len(pin_groups[best]) > configured:
+            return {k for k, h in proven.items() if h == best}, True
+    groups: dict[bytes, set] = {}
+    for (ip, _port), h in proven.items():
+        if h is not None:
+            groups.setdefault(h, set()).add(_netgroup(ip))
+    if not groups:
+        return None, False
+    ranked = sorted(((len(g), h) for h, g in groups.items()), reverse=True)
+    best_votes, best = ranked[0]
+    runner_up = ranked[1][0] if len(ranked) > 1 else 0
+    if best_votes < 2 or best_votes < 2 * runner_up:
+        if runner_up:
+            log.warning("Filter headers disagree (%d vs %d netgroups): undecided this cycle", best_votes, runner_up)
+        return None, False
+    if pin_groups and best not in pin_groups:
+        log.warning("The most common filter header is not the one the pinned peer gave: undecided this cycle")
+        return None, False
+    return {k for k, h in proven.items() if h == best}, False
+
+
+def agreed_headers(proven: dict, own: bytes | None, pinned=frozenset()) -> set | None:
+    return decide_headers(proven, own, pinned)[0]
+
+
+async def purge_denied(config, storage):
+    """At start: remove every trace of a denied address, and every queued address we would refuse to
+    contact (not public, or another port without being pinned), so they cannot take crawl slots."""
+    for ip in config.denied_peers:
+        for table in ("peers", "all_peers", "peer_attempts", "peer_holds"):
+            await storage._db.execute(f"DELETE FROM {table} WHERE ip = ?", (ip,))
+    static = {(p["ip"], p["port"]) for p in config.static_peers}
+    cur = await storage._db.execute("SELECT ip, port FROM all_peers")
+    for ip, port in [tuple(r) for r in await cur.fetchall()]:
+        if (ip, port) not in static and not gossip_peer_ok(ip, port, config.dgb_port):
+            await storage._db.execute("DELETE FROM all_peers WHERE ip = ? AND port = ?", (ip, port))
+    await storage._db.commit()
 
 
 HOLD_PROBE_UA = "/DGB-Bloom-Seeder-Hold:1.0/"
@@ -293,75 +382,105 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
     # discovery.
     known_filter = await storage.get_validated_peer_set()
     static_set   = {(p["ip"], p["port"]) for p in config.static_peers}
-    priority     = known_filter | static_set
+    # Peers we once verified (a row in peers, validated or dropped) are checked every cycle too, so a
+    # dropped one comes back the first cycle it matches again (until prune removes it).
+    cur = await storage._db.execute("SELECT ip, port FROM peers")
+    once_verified = {(r[0], r[1]) for r in await cur.fetchall()}
+    priority     = known_filter | static_set | once_verified
 
     # Priority peers always get crawled this cycle, taking budget from the queue.
     budget = max(0, config.crawl_max_peers - len(priority))
     normal = await storage.get_uncrawled_peers(limit=budget) if budget > 0 else []
     peers  = list(priority) + [p for p in normal if p not in priority]
+    # Checked where we connect, not only where addresses are parsed: only operator-pinned peers may use
+    # another port; nothing denied, nothing that is not a public address (review 2026-12-24).
+    denied = set(config.denied_peers)
+    allowed = lambda ip, port: ip not in denied and ((ip, port) in static_set or gossip_peer_ok(ip, port, config.dgb_port))
+    for ip, port in [p for p in peers if not allowed(*p)]:
+        # Never contacted, and deleted so it cannot keep taking a slot of the queue.
+        await storage._db.execute("DELETE FROM all_peers WHERE ip = ? AND port = ?", (ip, port))
+    await storage._db.commit()
+    peers = [p for p in peers if allowed(*p)]
 
     filter_found = 0
     total_checked = 0
     new_peers_discovered = 0
     sem = asyncio.Semaphore(config.crawl_concurrency)
 
+    # Our node is the yardstick. Without it this cycle verifies nobody and records no attempt
+    # (a node we could not judge is neither up nor down), but discovery goes on.
+    reference = await node_reference(config)
+    results: dict[tuple[str, int], dict | None] = {}
+
     async def check_peer(ip: str, port: int):
-        nonlocal filter_found, total_checked, new_peers_discovered
+        nonlocal total_checked
         async with sem:
             await storage.mark_crawled(ip, port)
-            result = await handshake_peer(
-                ip, port, config.dgb_magic, config.crawl_timeout
+            results[(ip, port)] = await handshake_peer(
+                ip, port, config.dgb_magic, config.crawl_timeout, reference=reference, dgb_port=config.dgb_port,
             )
             total_checked += 1
 
-            ts = int(time.time())
-            filter_verified = bool(result and result.get("filter_verified"))
+    await asyncio.gather(*[check_peer(ip, port) for ip, port in peers])
 
-            # Filter attempt-logging gate.
-            if (ip, port) in known_filter or filter_verified:
-                await storage.record_attempt(
-                    ip, port, success=filter_verified, ts=ts,
-                )
+    verified: set[tuple[str, int]] = set()
+    decided = False
+    authoritative = False
+    if reference:
+        proven = {}
+        for k, r in results.items():
+            ok = (r is not None and r["services"] & NODE_COMPACT_FILTERS
+                  and r.get("start_height", 0) >= reference["height"] - config.max_tip_lag)
+            proven[k] = r.get("filter_header") if ok else None
+        agreed, authoritative = decide_headers(proven, reference.get("own_header"), pinned=static_set)
+        decided = agreed is not None
+        verified = agreed or set()
 
+    ts = int(time.time())
+    for (ip, port), result in results.items():
+        try:
+            is_verified = (ip, port) in verified
+            # Undecided (no node, or a contest) is like no answer at all: nobody is up or down.
+            if decided and ((ip, port) in known_filter or is_verified):
+                await storage.record_attempt(ip, port, success=is_verified, ts=ts)
             if result is None:
-                return
+                continue
 
-            # Explicit-downgrade detection. If a previously-validated peer's
-            # current handshake no longer advertises the compact-filter bit,
-            # clear its validation timestamp so it drops from the filter API
-            # list on the next call — rather than waiting for uptime_score to
-            # decay below threshold via the failure-attempt path.
+            # A known peer that proved a DIFFERENT header leaves the list at once, but only on an
+            # authoritative decision (our node, or the pinned majority); on a plain vote it just takes
+            # the failed attempt above. Reversible: it is verified again the first time it matches.
+            proven_header = result.get("filter_header")
+            if (authoritative and (ip, port) in known_filter
+                    and not is_verified and proven_header is not None):
+                await storage.clear_validation(ip, port)
+                log.warning("FILTER DISPROVEN: %s:%d gave a header the others do not", ip, port)
+
+            # Explicit downgrade: a validated peer that stopped advertising the bit leaves the list now.
             advertised_services = result["services"]
             if (ip, port) in known_filter and not (advertised_services & NODE_COMPACT_FILTERS):
                 await storage.clear_validation(ip, port)
                 log.info("FILTER DOWNGRADED: %s:%d cleared validation (services=0x%x)",
                          ip, port, advertised_services)
 
-            # Upsert if the filter capability just verified.
-            if filter_verified:
+            if is_verified:
                 filter_found += 1
                 await storage.upsert_filter_peer(
-                    ip, port, result["services"],
-                    result["protocol_version"],
-                    result["user_agent"],
-                    ts,
-                    relay=result.get("relay"),
+                    ip, port, result["services"], result["protocol_version"],
+                    result["user_agent"], ts, relay=result.get("relay"),
                 )
                 log.info("FILTER VERIFIED: %s:%d %s (services=0x%02x)",
                          ip, port, result["user_agent"], result["services"])
 
-            # Add discovered peers to crawl queue
             discovered = result.get("discovered_peers", [])
             if discovered:
                 new_peers_discovered += len(discovered)
-                await storage.add_crawl_peers(
-                    [(p["ip"], p["port"]) for p in discovered]
-                )
+                await storage.add_crawl_peers([(p["ip"], p["port"]) for p in discovered])
+        except Exception:
+            # One peer's answer can never stop the others, or the prune below.
+            log.exception("Could not process %s:%d", ip, port)
 
-    tasks = [check_peer(ip, port) for ip, port in peers]
-    await asyncio.gather(*tasks)
-
-    pruned = await storage.prune(max_age_hours=config.prune_hours)
+    # An undecided cycle prunes nothing: a forced stalemate must not empty the database.
+    pruned = await storage.prune(max_age_hours=config.prune_hours) if decided else 0
     pruned_attempts = await storage.prune_attempts(window_days=config.ranking_window_days)
 
     elapsed = time.time() - start

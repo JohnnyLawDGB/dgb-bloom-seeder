@@ -2,6 +2,7 @@
 """Lightweight HTTP API serving compact-filter peer data."""
 
 import asyncio
+import re
 import time
 import logging
 from aiohttp import web
@@ -19,6 +20,28 @@ SERVICE_FLAG_NAMES = [
     (0x040, "COMPACT_FILTERS"),
     (0x400, "NETWORK_LIMITED"),
 ]
+
+
+def cap_per_netgroup(peers: list[dict], cap: int) -> list[dict]:
+    """At most `cap` peers from one /16, best first (relaunch review S3): one operator with a block of
+    addresses cannot fill a wallet's list."""
+    seen: dict[str, int] = {}
+    out = []
+    for p in peers:
+        g = ".".join(p["ip"].split(".")[:2])
+        if seen.get(g, 0) < cap:
+            seen[g] = seen.get(g, 0) + 1
+            out.append(p)
+    return out
+
+
+_UA = re.compile(r"^/DigiByte:(\d+)\.(\d+)(?:\.\d+)*")
+
+
+def dandelion_ok(peer: dict) -> bool:
+    """For ?capability=dandelion: DigiByte 8.26 or later (Dandelion++), and not a node that told us relay=0."""
+    m = _UA.match(peer.get("user_agent") or "")
+    return bool(m) and (int(m.group(1)), int(m.group(2))) >= (8, 26) and peer.get("relay") != 0
 
 
 def _services_to_capabilities(services: int) -> list[str]:
@@ -46,7 +69,7 @@ def create_app(config: Config, storage: Storage) -> web.Application:
         # peer that told us relay=0 (e.g. -blocksonly) disconnects whoever
         # announces a transaction to it and drops the stem. Those stay filter
         # peers and leave only the dandelion list (unknown relay is kept).
-        wants_tx_relay = request.query.get("capability", "").lower() == "dandelion"
+        capability = "dandelion" if request.query.get("capability", "").lower() == "dandelion" else "filter"
         peers = await storage.get_ranked_peers(
             window_days=config.ranking_window_days,
             prior_attempts=config.ranking_prior_attempts,
@@ -55,10 +78,13 @@ def create_app(config: Config, storage: Storage) -> web.Application:
             longevity_weight=config.ranking_longevity_weight,
             inclusion_threshold=config.ranking_inclusion_threshold,
             max_age_hours=config.api_max_age_hours,
-            limit=config.api_max_results,
+            limit=100_000,  # every eligible peer: the cap and the filters below must never under-fill
         )
-        if wants_tx_relay:
-            peers = [p for p in peers if p.get("relay") != 0]
+        denied = set(config.denied_peers)
+        peers = [p for p in peers if p["ip"] not in denied]
+        if capability == "dandelion":
+            peers = [p for p in peers if dandelion_ok(p)]
+        peers = cap_per_netgroup(peers, config.ranking_max_per_netgroup)[:config.api_max_results]
         for p in peers:
             p["peer_capability"] = "filter"
             p["services_hex"] = f"0x{p['services']:x}"
@@ -68,7 +94,7 @@ def create_app(config: Config, storage: Storage) -> web.Application:
         return web.json_response({
             "peers": peers,
             "count": len(peers),
-            "capability": "filter",
+            "capability": capability,
             "crawl_age_seconds": crawl_age,
         })
 

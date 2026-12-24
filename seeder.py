@@ -8,7 +8,7 @@ import time
 
 from seeder.config import load_config
 from seeder.storage import Storage
-from seeder.crawler import crawl_cycle, resolve_seeds, crawler_loop
+from seeder.crawler import crawl_cycle, resolve_seeds, crawler_loop, purge_denied
 from seeder.api import start_api, set_last_crawl_time, create_app
 from aiohttp import web
 
@@ -29,6 +29,7 @@ async def main():
     # Init storage
     storage = Storage(config.db_path)
     await storage.init()
+    await purge_denied(config, storage)  # a denied address leaves no trace
 
     # Seed initial peers from DNS
     dns_peers = await resolve_seeds(config.dns_seeds, config.dgb_port)

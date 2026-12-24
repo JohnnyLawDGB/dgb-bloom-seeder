@@ -1,5 +1,15 @@
-aiohttp>=3.9
-aiosqlite>=0.19
-pyyaml>=6.0
-pytest>=8.0
-pytest-asyncio>=0.23
+# Exact versions (relaunch review S7). Install on the server with: pip install --require-hashes -r requirements.lock
+# where requirements.lock is made ON the server's Python (3.14) by: pip download -r requirements.txt -d wheels,
+# then pip hash wheels/* (runbook). Never "pip install" a version that is not written here.
+aiohttp==3.13.5
+aiohappyeyeballs==2.6.1
+aiosignal==1.4.0
+attrs==26.1.0
+frozenlist==1.8.0
+idna==3.11
+multidict==6.7.1
+propcache==0.4.1
+yarl==1.23.0
+aiosqlite==0.22.1
+PyYAML==6.0.3
+typing_extensions==4.15.0

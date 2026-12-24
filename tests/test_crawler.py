@@ -12,6 +12,18 @@ from seeder.protocol import NODE_NETWORK, NODE_COMPACT_FILTERS
 from seeder.storage import Storage
 
 
+# Our node's yardstick for these tests: it keeps a filter index, so one peer that hands out the
+# right header is enough (the agreement rules have their own tests in test_relaunch_fixes.py).
+GOOD_HEADER = b"\xab" * 32
+REF = {"height": 0, "check_height": 0, "count": 100, "stop_hash": b"\x01" * 32, "own_header": GOOD_HEADER}
+
+
+@pytest.fixture(autouse=True)
+def our_node():
+    with patch("seeder.crawler.node_reference", new=AsyncMock(return_value=REF)):
+        yield
+
+
 @pytest_asyncio.fixture
 async def db():
     store = Storage(":memory:")
@@ -33,7 +45,7 @@ def filter_only_result(ip: str, port: int) -> dict:
         "ip": ip, "port": port, "protocol_version": 70019,
         "services": NODE_NETWORK | NODE_COMPACT_FILTERS,
         "user_agent": "/DigiByte:9.26.4/", "timestamp": 0, "start_height": 0,
-        "relay": False, "discovered_peers": [], "filter_verified": True,
+        "relay": False, "discovered_peers": [], "filter_header": GOOD_HEADER,
     }
 
 
@@ -42,7 +54,7 @@ async def test_crawl_logs_filter_attempt_when_newly_verified(db):
     cfg = make_config()
     await db.add_crawl_peers([("8.8.8.8", 12024)])
 
-    async def fake_handshake(ip, port, magic, timeout):
+    async def fake_handshake(ip, port, magic, timeout, **kw):
         return filter_only_result(ip, port)
 
     with patch("seeder.crawler.handshake_peer",
@@ -64,7 +76,7 @@ async def test_crawl_logs_filter_failure_for_known_peer_that_drops(db):
     await db.upsert_filter_peer("1.1.1.1", 12024, 0x40, 70019, "/a/", now - 3600)
     await db.add_crawl_peers([("1.1.1.1", 12024)])
 
-    async def fake_handshake(ip, port, magic, timeout):
+    async def fake_handshake(ip, port, magic, timeout, **kw):
         return None
 
     with patch("seeder.crawler.handshake_peer", new=AsyncMock(side_effect=fake_handshake)):
@@ -82,7 +94,7 @@ async def test_crawl_does_not_log_unknown_unverified_peer(db):
     cfg = make_config()
     await db.add_crawl_peers([("9.9.9.9", 12024)])
 
-    async def fake_handshake(ip, port, magic, timeout):
+    async def fake_handshake(ip, port, magic, timeout, **kw):
         return None
 
     with patch("seeder.crawler.handshake_peer", new=AsyncMock(side_effect=fake_handshake)):
@@ -113,7 +125,7 @@ async def test_crawl_prioritizes_static_peers_even_when_recently_crawled(db):
 
     crawled_ips: list[str] = []
 
-    async def fake_handshake(ip, port, magic, timeout):
+    async def fake_handshake(ip, port, magic, timeout, **kw):
         crawled_ips.append(ip)
         return None
 
@@ -133,10 +145,10 @@ async def test_crawl_clears_filter_validation_on_services_downgrade(db):
     await db.upsert_filter_peer("5.5.5.5", 12024, 0x44d, 70019, "/up/", now - 3600)
     await db.add_crawl_peers([("5.5.5.5", 12024)])
 
-    async def fake_handshake(ip, port, magic, timeout):
+    async def fake_handshake(ip, port, magic, timeout, **kw):
         r = filter_only_result(ip, port)
         r["services"] = NODE_NETWORK | 0x04   # NETWORK | BLOOM only — no COMPACT_FILTERS
-        r["filter_verified"] = False
+        r["filter_header"] = None
         return r
 
     with patch("seeder.crawler.handshake_peer", new=AsyncMock(side_effect=fake_handshake)):
@@ -164,7 +176,7 @@ async def test_crawl_ignores_preexisting_bloom_validated_peer(db):
     await db._db.commit()
     await db.add_crawl_peers([("3.3.3.3", 12024)])
 
-    async def fake_handshake(ip, port, magic, timeout):
+    async def fake_handshake(ip, port, magic, timeout, **kw):
         return filter_only_result(ip, port)  # answers, COMPACT_FILTERS only, no bloom bit
 
     with patch("seeder.crawler.handshake_peer", new=AsyncMock(side_effect=fake_handshake)):

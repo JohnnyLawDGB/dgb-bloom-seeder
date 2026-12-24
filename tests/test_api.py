@@ -66,7 +66,8 @@ async def test_peers_capability_filter_explicit(client, db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cap", ["bloom", "dandelion", "filter|bloom", "bloom|filter", "totally-unknown"])
+# "dandelion" has its own list and answers capability "dandelion" (relaunch review S8).
+@pytest.mark.parametrize("cap", ["bloom", "filter|bloom", "bloom|filter", "totally-unknown"])
 async def test_peers_legacy_and_unknown_capabilities_soft_alias_to_filter(client, db, cap):
     """Every legacy/unknown capability returns the filter list — never 400/404."""
     await _seed_filter_peer(db)
@@ -122,7 +123,7 @@ async def _seed_peer_with_relay(db, ip, relay):
     await db._db.execute("""
         INSERT INTO peers (ip, port, services, protocol_version, user_agent,
                            last_seen, first_seen, bloom_validated_at, filter_validated_at, relay)
-        VALUES (?, 12024, 0x44d, 70019, '/f/', ?, ?, NULL, ?, ?)
+        VALUES (?, 12024, 0x44d, 70019, '/DigiByte:8.26.1/', ?, ?, NULL, ?, ?)
     """, (ip, now, now, now, relay))
     await db._db.commit()
     await db.record_attempt(ip, 12024, success=True, ts=now)
@@ -130,12 +131,13 @@ async def _seed_peer_with_relay(db, ip, relay):
 
 @pytest.mark.asyncio
 async def test_dandelion_leaves_out_peers_that_do_not_relay_transactions(client, db):
-    await _seed_peer_with_relay(db, "3.3.3.1", 1)
-    await _seed_peer_with_relay(db, "3.3.3.0", 0)
+    # three different /16s, so the per-/16 cap does not decide this test
+    await _seed_peer_with_relay(db, "3.1.3.1", 1)
+    await _seed_peer_with_relay(db, "3.2.3.0", 0)
     await _seed_peer_with_relay(db, "3.3.3.9", None)   # not yet re-crawled: unknown, kept
     data = await (await client.get("/peers?capability=dandelion")).json()
     ips = {p["ip"] for p in data["peers"]}
-    assert ips == {"3.3.3.1", "3.3.3.9"}
+    assert ips == {"3.1.3.1", "3.3.3.9"}
     assert data["count"] == 2
 
 

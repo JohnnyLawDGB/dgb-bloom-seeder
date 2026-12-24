@@ -178,12 +178,16 @@ def decide_headers(proven: dict, own: bytes | None, pinned=frozenset()) -> tuple
         if k in pinned and h is not None:
             pin_groups.setdefault(h, set()).add(_netgroup(k[0]))
     answered = len(set().union(*pin_groups.values())) if pin_groups else 0
+    configured = len({_netgroup(ip) for ip, _port in pinned})
     if answered >= 2:
         best = max(pin_groups, key=lambda h: len(pin_groups[h]))
-        if 2 * len(pin_groups[best]) > answered:
+        if 2 * len(pin_groups[best]) <= answered:
+            log.warning("Pinned peers disagree about the filter header: undecided this cycle")
+            return None, False
+        # Authority needs a majority of ALL pinned /16s, not just of those that answered: two pins left
+        # standing must not decide alone. Below that quorum the plain vote below applies (never authoritative).
+        if 2 * len(pin_groups[best]) > configured:
             return {k for k, h in proven.items() if h == best}, True
-        log.warning("Pinned peers disagree about the filter header: undecided this cycle")
-        return None, False
     groups: dict[bytes, set] = {}
     for (ip, _port), h in proven.items():
         if h is not None:

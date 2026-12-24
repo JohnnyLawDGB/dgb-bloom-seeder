@@ -342,6 +342,20 @@ def test_pinned_peers_anchor_the_vote():
     assert v == {("1.1.1.1", 12024), ("3.3.3.3", 12024), ("5.5.5.5", 12024)} and auth is False
 
 
+def test_authority_needs_a_majority_of_all_pins():
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    pins = {(f"{i}.1.1.1", 12024) for i in range(1, 7)}           # six pinned /16s
+    two_left = {("1.1.1.1", 12024): a, ("2.1.1.1", 12024): a}     # only two answered
+    v, auth = decide_headers({**two_left, ("30.1.1.1", 12024): a}, own=None, pinned=pins)
+    assert auth is False and v == {("1.1.1.1", 12024), ("2.1.1.1", 12024), ("30.1.1.1", 12024)}
+    # ... and they cannot override a broad vote against them
+    many_new = {(f"{i}.{i}.1.1", 12024): b for i in range(40, 50)}
+    assert decide_headers({**two_left, **many_new}, own=None, pinned=pins) == (None, False)
+    # four of six agree: authoritative
+    four = {(f"{i}.1.1.1", 12024): a for i in range(1, 5)}
+    assert decide_headers({**four, **many_new}, own=None, pinned=pins)[1] is True
+
+
 @pytest.mark.asyncio
 async def test_pinned_majority_drops_a_disproven_peer_and_takes_it_back_when_it_matches(db):
     a, b = b"\xaa" * 32, b"\xbb" * 32

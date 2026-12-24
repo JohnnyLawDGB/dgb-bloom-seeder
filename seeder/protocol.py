@@ -2,6 +2,7 @@
 """DigiByte P2P protocol message encoding and decoding."""
 
 import hashlib
+import ipaddress
 import struct
 import socket
 import os
@@ -158,34 +159,69 @@ def build_getcfheaders(
 
 
 
-def parse_addr_payload(payload: bytes) -> list[dict]:
-    """Parse an addr message payload. Returns list of peer dicts."""
+def gossip_peer_ok(ip: str, port: int, dgb_port: int) -> bool:
+    """A gossiped address we may connect to: a public IPv4 unicast address on the DigiByte port.
+
+    Anything else is refused, so that nobody can use the seeder to reach private networks,
+    cloud metadata, or other services on other ports (relaunch review S4)."""
+    if port != dgb_port:
+        return False
+    try:
+        a = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    return a.is_global and not a.is_multicast
+
+
+def parse_addr_payload(payload: bytes, dgb_port: int = 12024) -> list[dict]:
+    """Parse an addr message payload. Returns the peers we may connect to (see gossip_peer_ok)."""
     if not payload:
         return []
     count, offset = decode_varint(payload)
     peers = []
-    for _ in range(count):
+    for _ in range(min(count, 1000)):
         if offset + 30 > len(payload):
             break
-        # 4 bytes timestamp + 26 bytes net_addr
         offset += 4  # skip timestamp
         services = struct.unpack_from("<Q", payload, offset)[0]
         offset += 8
-        # IPv6 address: 16 bytes. Last 4 are IPv4 if starts with ffff
         ip_bytes = payload[offset:offset + 16]
         offset += 16
         port = struct.unpack_from(">H", payload, offset)[0]
         offset += 2
-
-        # Extract IPv4 from IPv4-mapped IPv6
-        if ip_bytes[:12] == b"\x00" * 10 + b"\xff\xff":
-            ip = socket.inet_ntoa(ip_bytes[12:16])
-        else:
-            continue  # skip IPv6 peers for now
-
-        # Skip private/reserved IPs
-        if ip.startswith("0.") or ip.startswith("127.") or ip.startswith("10.") or ip.startswith("192.168."):
-            continue
-
-        peers.append({"ip": ip, "port": port, "services": services})
+        if ip_bytes[:12] != b"\x00" * 10 + b"\xff\xff":
+            continue  # IPv6 peers are not crawled
+        ip = socket.inet_ntoa(ip_bytes[12:16])
+        if gossip_peer_ok(ip, port, dgb_port):
+            peers.append({"ip": ip, "port": port, "services": services})
     return peers
+
+
+MAX_CFHEADERS = 2000  # BIP157
+
+
+def parse_cfheaders_payload(payload: bytes) -> dict | None:
+    """A cfheaders message (BIP157), or None when it is not exactly one."""
+    try:
+        if len(payload) < 1 + 32 + 32 + 1:
+            return None
+        ftype = payload[0]
+        stop, prev = payload[1:33], payload[33:65]
+        count, n = decode_varint(payload[65:])
+        if count > MAX_CFHEADERS:
+            return None
+        start = 65 + n
+        if len(payload) != start + 32 * count:
+            return None
+        hashes = [payload[start + 32 * i:start + 32 * (i + 1)] for i in range(count)]
+        return {"filter_type": ftype, "stop_hash": stop, "prev_header": prev, "hashes": hashes}
+    except (IndexError, struct.error):
+        return None
+
+
+def final_filter_header(prev_header: bytes, hashes: list[bytes]) -> bytes:
+    """BIP157: header_i = dSHA256(filter_hash_i || header_(i-1)). The header of the last block."""
+    h = prev_header
+    for x in hashes:
+        h = hashlib.sha256(hashlib.sha256(x + h).digest()).digest()
+    return h

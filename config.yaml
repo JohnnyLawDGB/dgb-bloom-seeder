@@ -32,7 +32,6 @@ static_peers:
   - { ip: "64.182.71.55",     port: 12024, source: "filter-pin" }
   - { ip: "64.182.71.56",     port: 12024, source: "filter-pin" }
   - { ip: "70.253.65.85",     port: 12024, source: "filter-pin" }
-  - { ip: "134.199.198.90",   port: 12024, source: "filter-pin" }
   - { ip: "129.212.182.152", port: 12024, source: "filter-vps" }
   - { ip: "174.131.163.123", port: 12024, source: "filter-vps" }
   # CGNAT'd home nodes reach the relay via reverse SSH tunnels (dgb-tunnel.sh),
@@ -40,12 +39,13 @@ static_peers:
   # own CGNAT address. Do not add a raw public-IP entry for these (e.g. the old
   # 149.76.66.207:22024 johnnylaw entry never resolved — 149.76.66.207 is the
   # home CGNAT egress IP with no port-forward).
-  - { ip: "134.199.198.90",   port: 13024, source: "polloloco-tunnel" }   # polloloco :12024 via digiscope.me relay
+  # 134.199.198.90 (the old digiscope.me server, :12024 and the :13024 tunnel) was removed 2026-12-24:
+  # that server was compromised on 2026-12-06. Never pin it again.
   - { ip: "129.212.182.152", port: 13025, source: "johnnylaw-tunnel" }   # johnnylaw :22024 via adam's VPS relay
 
 # API
 api_port: 8025
-api_host: "0.0.0.0"
+api_host: "127.0.0.1"   # behind nginx (/api/peers); never 0.0.0.0
 api_max_results: 25
 api_max_age_hours: 6
 
@@ -79,6 +79,17 @@ hold_probe_enabled: false
 hold_probe_seconds: 60
 hold_probe_concurrency: 4
 hold_probe_timeout: 5
+
+# Our node: the yardstick. A peer is a filter peer only if it hands out real filter headers
+# that agree with others (or with our node, once it keeps a filter index), and is near our tip.
+node_rpc_url: "http://127.0.0.1:14022"
+node_rpc_user: "seeder"
+node_rpc_password_file: "/etc/digiscope/node-rpc-seeder.secret"
+node_has_filter_index: false
+filter_check_depth: 6
+filter_check_count: 100
+max_tip_lag: 20
+ranking_max_per_netgroup: 2
 
 # Database
 db_path: "bloom_seeder.db"

@@ -11,8 +11,9 @@ from seeder.protocol import (
     HEADER_SIZE, NODE_COMPACT_FILTERS,
     make_message, parse_message_header, build_version_payload,
     parse_version_payload, build_verack, build_getaddr,
-    build_getcfheaders, parse_addr_payload,
+    build_getcfheaders, parse_addr_payload, parse_cfheaders_payload, final_filter_header,
 )
+from seeder.node import node_reference
 from seeder.storage import Storage
 
 log = logging.getLogger("crawler")
@@ -34,11 +35,36 @@ async def resolve_seeds(seeds: list[str], port: int) -> list[tuple[str, int]]:
     return peers
 
 
+async def _read_cfheaders(reader, writer, magic, reference, timeout=5.0):
+    """Wait for the cfheaders answer to our getcfheaders; answer pings meanwhile. The header it proves, or None."""
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        header = await asyncio.wait_for(reader.readexactly(HEADER_SIZE), timeout=remaining)
+        cmd, plen, _ = parse_message_header(header)
+        if plen > 100_000:
+            return None
+        body = await asyncio.wait_for(reader.readexactly(plen), timeout=max(0.1, remaining)) if plen else b""
+        if cmd == "ping":
+            writer.write(make_message(magic, "pong", body[:8]))
+            await writer.drain()
+        elif cmd == "cfheaders":
+            p = parse_cfheaders_payload(body)
+            if (p is None or p["filter_type"] != 0 or p["stop_hash"] != reference["stop_hash"]
+                    or len(p["hashes"]) != reference["count"]):
+                return None
+            return final_filter_header(p["prev_header"], p["hashes"])
+
+
 async def handshake_peer(
-    ip: str, port: int, magic: bytes, timeout: int = 5
+    ip: str, port: int, magic: bytes, timeout: int = 5, reference: dict | None = None, dgb_port: int = 12024
 ) -> dict | None:
     """Connect to a peer, perform version handshake, request addrs.
-    Returns peer info dict or None on failure."""
+    Returns peer info dict or None on failure. With a reference from our node and the
+    compact-filter bit advertised, also asks for real filter headers: info["filter_header"]
+    is the header they prove, or None. Whether that counts is decided in crawl_cycle."""
     try:
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(ip, port), timeout=timeout
@@ -71,31 +97,24 @@ async def handshake_peer(
         writer.write(build_verack(magic))
         await writer.drain()
 
-        # Try to read their verack, then verify compact-filter support
+        # Read their verack, then ask for real filter headers (relaunch review S1). Advertising
+        # the bit, staying quiet or sending anything else proves nothing.
         addrs = []
-        filter_verified = False
+        filter_header = None
         try:
-            # Read verack
             header = await asyncio.wait_for(reader.readexactly(HEADER_SIZE), timeout=2)
             cmd, plen, _ = parse_message_header(header)
             if plen > 0:
                 await asyncio.wait_for(reader.readexactly(plen), timeout=2)
 
-            # If peer advertises NODE_COMPACT_FILTERS, verify with a getcfheaders round-trip.
-            # A peer that doesn't actually support BIP 157 will disconnect on this message.
-            if info["services"] & NODE_COMPACT_FILTERS:
-                writer.write(build_getcfheaders(magic))
+            if reference and info["services"] & NODE_COMPACT_FILTERS:
+                start = reference["check_height"] - reference["count"] + 1
+                writer.write(build_getcfheaders(magic, 0, start, reference["stop_hash"]))
                 await writer.drain()
                 try:
-                    header = await asyncio.wait_for(reader.readexactly(HEADER_SIZE), timeout=2)
-                    cmd, plen, _ = parse_message_header(header)
-                    if plen > 0 and plen < 100_000:
-                        await asyncio.wait_for(reader.readexactly(plen), timeout=2)
-                    filter_verified = True
-                except asyncio.TimeoutError:
-                    filter_verified = True
-                except (asyncio.IncompleteReadError, ConnectionError):
-                    filter_verified = False
+                    filter_header = await _read_cfheaders(reader, writer, magic, reference)
+                except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+                    filter_header = None
 
             # Send getaddr to discover more peers
             try:
@@ -113,7 +132,7 @@ async def handshake_peer(
                     elif plen > 0:
                         break
                     if cmd == "addr" and body:
-                        addrs = parse_addr_payload(body)
+                        addrs = parse_addr_payload(body, dgb_port)
                         break
             except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
                 pass  # addr collection is best-effort
@@ -122,7 +141,7 @@ async def handshake_peer(
             pass
 
         info["discovered_peers"] = addrs
-        info["filter_verified"] = filter_verified
+        info["filter_header"] = filter_header
         return info
 
     except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, Exception) as e:
@@ -134,6 +153,27 @@ async def handshake_peer(
             await writer.wait_closed()
         except Exception:
             pass
+
+
+def agreed_headers(proven: dict, own: bytes | None) -> set:
+    """Which peers proved the right filter header (relaunch review S1).
+
+    With our node's own header: exactly those that match it. Without one: those that match the
+    header most peers gave, only if at least two gave it and no other header was given as often.
+    One node alone, or a tie, proves nothing."""
+    if own is not None:
+        return {k for k, h in proven.items() if h == own}
+    counts: dict[bytes, int] = {}
+    for h in proven.values():
+        if h is not None:
+            counts[h] = counts.get(h, 0) + 1
+    if not counts:
+        return set()
+    ranked = sorted(counts.values(), reverse=True)
+    best = max(counts, key=counts.get)
+    if counts[best] < 2 or (len(ranked) > 1 and ranked[1] == ranked[0]):
+        return set()
+    return {k for k, h in proven.items() if h == best}
 
 
 HOLD_PROBE_UA = "/DGB-Bloom-Seeder-Hold:1.0/"
@@ -305,61 +345,59 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
     new_peers_discovered = 0
     sem = asyncio.Semaphore(config.crawl_concurrency)
 
+    # Our node is the yardstick. Without it this cycle verifies nobody and records no attempt
+    # (a node we could not judge is neither up nor down), but discovery goes on.
+    reference = await node_reference(config)
+    results: dict[tuple[str, int], dict | None] = {}
+
     async def check_peer(ip: str, port: int):
-        nonlocal filter_found, total_checked, new_peers_discovered
+        nonlocal total_checked
         async with sem:
             await storage.mark_crawled(ip, port)
-            result = await handshake_peer(
-                ip, port, config.dgb_magic, config.crawl_timeout
+            results[(ip, port)] = await handshake_peer(
+                ip, port, config.dgb_magic, config.crawl_timeout, reference=reference, dgb_port=config.dgb_port,
             )
             total_checked += 1
 
-            ts = int(time.time())
-            filter_verified = bool(result and result.get("filter_verified"))
+    await asyncio.gather(*[check_peer(ip, port) for ip, port in peers])
 
-            # Filter attempt-logging gate.
-            if (ip, port) in known_filter or filter_verified:
-                await storage.record_attempt(
-                    ip, port, success=filter_verified, ts=ts,
-                )
+    verified: set[tuple[str, int]] = set()
+    if reference:
+        proven = {}
+        for k, r in results.items():
+            ok = (r is not None and r["services"] & NODE_COMPACT_FILTERS
+                  and r.get("start_height", 0) >= reference["height"] - config.max_tip_lag)
+            proven[k] = r.get("filter_header") if ok else None
+        verified = agreed_headers(proven, reference.get("own_header"))
 
-            if result is None:
-                return
+    ts = int(time.time())
+    for (ip, port), result in results.items():
+        is_verified = (ip, port) in verified
+        if reference and ((ip, port) in known_filter or is_verified):
+            await storage.record_attempt(ip, port, success=is_verified, ts=ts)
+        if result is None:
+            continue
 
-            # Explicit-downgrade detection. If a previously-validated peer's
-            # current handshake no longer advertises the compact-filter bit,
-            # clear its validation timestamp so it drops from the filter API
-            # list on the next call — rather than waiting for uptime_score to
-            # decay below threshold via the failure-attempt path.
-            advertised_services = result["services"]
-            if (ip, port) in known_filter and not (advertised_services & NODE_COMPACT_FILTERS):
-                await storage.clear_validation(ip, port)
-                log.info("FILTER DOWNGRADED: %s:%d cleared validation (services=0x%x)",
-                         ip, port, advertised_services)
+        # Explicit downgrade: a validated peer that stopped advertising the bit leaves the list now.
+        advertised_services = result["services"]
+        if (ip, port) in known_filter and not (advertised_services & NODE_COMPACT_FILTERS):
+            await storage.clear_validation(ip, port)
+            log.info("FILTER DOWNGRADED: %s:%d cleared validation (services=0x%x)",
+                     ip, port, advertised_services)
 
-            # Upsert if the filter capability just verified.
-            if filter_verified:
-                filter_found += 1
-                await storage.upsert_filter_peer(
-                    ip, port, result["services"],
-                    result["protocol_version"],
-                    result["user_agent"],
-                    ts,
-                    relay=result.get("relay"),
-                )
-                log.info("FILTER VERIFIED: %s:%d %s (services=0x%02x)",
-                         ip, port, result["user_agent"], result["services"])
+        if is_verified:
+            filter_found += 1
+            await storage.upsert_filter_peer(
+                ip, port, result["services"], result["protocol_version"],
+                result["user_agent"], ts, relay=result.get("relay"),
+            )
+            log.info("FILTER VERIFIED: %s:%d %s (services=0x%02x)",
+                     ip, port, result["user_agent"], result["services"])
 
-            # Add discovered peers to crawl queue
-            discovered = result.get("discovered_peers", [])
-            if discovered:
-                new_peers_discovered += len(discovered)
-                await storage.add_crawl_peers(
-                    [(p["ip"], p["port"]) for p in discovered]
-                )
-
-    tasks = [check_peer(ip, port) for ip, port in peers]
-    await asyncio.gather(*tasks)
+        discovered = result.get("discovered_peers", [])
+        if discovered:
+            new_peers_discovered += len(discovered)
+            await storage.add_crawl_peers([(p["ip"], p["port"]) for p in discovered])
 
     pruned = await storage.prune(max_age_hours=config.prune_hours)
     pruned_attempts = await storage.prune_attempts(window_days=config.ranking_window_days)

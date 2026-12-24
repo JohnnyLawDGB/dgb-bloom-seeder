@@ -27,7 +27,7 @@ class Config:
     static_peers: list[dict] = field(default_factory=list)
 
     api_port: int = 8025
-    api_host: str = "0.0.0.0"
+    api_host: str = "127.0.0.1"  # behind nginx; never 0.0.0.0 (relaunch review S6)
     api_max_results: int = 25
     api_max_age_hours: int = 6
 
@@ -52,6 +52,18 @@ class Config:
     hold_probe_seconds: int = 60
     hold_probe_concurrency: int = 4
     hold_probe_timeout: int = 5
+
+    # ---- OUR NODE: the yardstick (relaunch review S1, S2) ----------------
+    # A read-only login with rpcwhitelist=seeder:getblockcount,getblockhash (plus getblockfilter
+    # when node_has_filter_index). Without an answer from it, no peer is verified.
+    node_rpc_url: str = "http://127.0.0.1:14022"
+    node_rpc_user: str = "seeder"
+    node_rpc_password_file: str = "/etc/digiscope/node-rpc-seeder.secret"
+    node_has_filter_index: bool = False
+    filter_check_depth: int = 6      # ask for filter headers ending this far below our tip
+    filter_check_count: int = 100    # this many of them (BIP157 allows 2000)
+    max_tip_lag: int = 20            # a peer more than this many blocks behind us is not handed out (~5 min)
+    ranking_max_per_netgroup: int = 2  # peers from one /16 in an answer (relaunch review S3)
 
     db_path: str = "bloom_seeder.db"
     log_level: str = "INFO"

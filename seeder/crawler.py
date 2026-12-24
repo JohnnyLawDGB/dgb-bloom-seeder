@@ -157,6 +157,9 @@ async def handshake_peer(
             pass
 
 
+MIN_PIN_QUORUM = 3  # agreeing pinned /16s needed for an authoritative decision
+
+
 def _netgroup(ip: str) -> str:
     return ".".join(ip.split(".")[:2])
 
@@ -165,11 +168,11 @@ def decide_headers(proven: dict, own: bytes | None, pinned=frozenset()) -> tuple
     """(the peers that proved the right filter header, or None if undecided; whether the decision is authoritative).
 
     1. Our node's own header, when it keeps a filter index: authoritative.
-    2. Else the pinned peers, when pinned peers from at least two /16s answered: the header of a strict
-       majority of those /16s wins, whatever unpinned nodes say (they cannot force a stalemate). Authoritative.
-       No strict majority among them: undecided.
-    3. Else (too few pinned answers) a vote of everyone, one vote per /16: at least two /16s and twice any
-       other answer, and not against the one pinned peer that answered. Never authoritative.
+    2. Else, when pinned peers from at least two /16s answered: the header of a strict majority of those
+       /16s wins, whatever unpinned nodes say (they cannot override it or force a stalemate). Authoritative
+       only with at least MIN_PIN_QUORUM agreeing pinned /16s. No strict majority among them: undecided.
+    3. Else (one pinned answer or none) a vote of everyone, one vote per /16: at least two /16s and twice
+       any other answer, and not against the one pinned peer that answered. Never authoritative.
     Only an authoritative decision may drop a peer that proved a different header."""
     if own is not None:
         return {k for k, h in proven.items() if h == own}, True
@@ -178,16 +181,18 @@ def decide_headers(proven: dict, own: bytes | None, pinned=frozenset()) -> tuple
         if k in pinned and h is not None:
             pin_groups.setdefault(h, set()).add(_netgroup(k[0]))
     answered = len(set().union(*pin_groups.values())) if pin_groups else 0
-    configured = len({_netgroup(ip) for ip, _port in pinned})
+    pin_header = None
     if answered >= 2:
+        # The pinned /16s that answered decide among themselves; no number of unpinned nodes can override them.
         best = max(pin_groups, key=lambda h: len(pin_groups[h]))
         if 2 * len(pin_groups[best]) <= answered:
             log.warning("Pinned peers disagree about the filter header: undecided this cycle")
             return None, False
-        # Authority needs a majority of ALL pinned /16s, not just of those that answered: two pins left
-        # standing must not decide alone. Below that quorum the plain vote below applies (never authoritative).
-        if 2 * len(pin_groups[best]) > configured:
-            return {k for k, h in proven.items() if h == best}, True
+        # Authoritative (may drop peers) only with at least MIN_PIN_QUORUM agreeing pinned /16s. Pins that
+        # are down do not count against it, so dead pins cannot make authority unreachable.
+        return {k for k, h in proven.items() if h == best}, len(pin_groups[best]) >= MIN_PIN_QUORUM
+    if answered == 1:
+        pin_header = next(iter(pin_groups))  # one pin cannot decide alone, but the vote must agree with it
     groups: dict[bytes, set] = {}
     for (ip, _port), h in proven.items():
         if h is not None:
@@ -201,7 +206,7 @@ def decide_headers(proven: dict, own: bytes | None, pinned=frozenset()) -> tuple
         if runner_up:
             log.warning("Filter headers disagree (%d vs %d netgroups): undecided this cycle", best_votes, runner_up)
         return None, False
-    if pin_groups and best not in pin_groups:
+    if pin_header is not None and best != pin_header:
         log.warning("The most common filter header is not the one the pinned peer gave: undecided this cycle")
         return None, False
     return {k for k, h in proven.items() if h == best}, False

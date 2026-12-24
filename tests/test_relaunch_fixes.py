@@ -327,7 +327,7 @@ def test_pinned_peers_anchor_the_vote():
     pinned = {("1.1.1.1", 12024): a, ("2.2.2.2", 12024): a}             # two pinned /16s say a
     # the pinned majority decides, however many new nodes disagree (they cannot force a stalemate)
     v, auth = decide_headers({**many_new, **pinned}, own=None, pinned=set(pinned))
-    assert v == set(pinned) and auth is True
+    assert v == set(pinned) and auth is False   # selects, but two pins may not drop anyone (quorum is 3)
     # pinned peers split evenly: undecided
     split = {("1.1.1.1", 12024): a, ("2.2.2.2", 12024): b}
     assert decide_headers({**split, ("3.3.3.3", 12024): a}, own=None, pinned=set(split)) == (None, False)
@@ -342,18 +342,26 @@ def test_pinned_peers_anchor_the_vote():
     assert v == {("1.1.1.1", 12024), ("3.3.3.3", 12024), ("5.5.5.5", 12024)} and auth is False
 
 
-def test_authority_needs_a_majority_of_all_pins():
+def test_authority_needs_three_agreeing_pins_and_dead_pins_do_not_block_it():
     a, b = b"\xaa" * 32, b"\xbb" * 32
-    pins = {(f"{i}.1.1.1", 12024) for i in range(1, 7)}           # six pinned /16s
-    two_left = {("1.1.1.1", 12024): a, ("2.1.1.1", 12024): a}     # only two answered
-    v, auth = decide_headers({**two_left, ("30.1.1.1", 12024): a}, own=None, pinned=pins)
-    assert auth is False and v == {("1.1.1.1", 12024), ("2.1.1.1", 12024), ("30.1.1.1", 12024)}
-    # ... and they cannot override a broad vote against them
+    pins = {(f"{i}.1.1.1", 12024) for i in range(1, 17)}           # sixteen pinned /16s, most of them down
     many_new = {(f"{i}.{i}.1.1", 12024): b for i in range(40, 50)}
-    assert decide_headers({**two_left, **many_new}, own=None, pinned=pins) == (None, False)
-    # four of six agree: authoritative
-    four = {(f"{i}.1.1.1", 12024): a for i in range(1, 5)}
-    assert decide_headers({**four, **many_new}, own=None, pinned=pins)[1] is True
+    # two pins agree: they select, the crowd cannot override, but they may not drop anyone
+    two = {("1.1.1.1", 12024): a, ("2.1.1.1", 12024): a}
+    v, auth = decide_headers({**two, **many_new}, own=None, pinned=pins)
+    assert v == set(two) and auth is False
+    # three agree, thirteen down: authoritative
+    three = {**two, ("3.1.1.1", 12024): a}
+    assert decide_headers({**three, **many_new}, own=None, pinned=pins) == (set(three), True)
+
+
+def test_pins_a_a_b_and_a_crowd_of_b_still_select_a():
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    pins = {(f"{i}.1.1.1", 12024) for i in range(1, 7)}
+    got = {("1.1.1.1", 12024): a, ("2.1.1.1", 12024): a, ("3.1.1.1", 12024): b,
+           **{(f"{i}.{i}.1.1", 12024): b for i in range(40, 50)}}
+    v, auth = decide_headers(got, own=None, pinned=pins)
+    assert v == {("1.1.1.1", 12024), ("2.1.1.1", 12024)} and auth is False
 
 
 @pytest.mark.asyncio
@@ -361,10 +369,11 @@ async def test_pinned_majority_drops_a_disproven_peer_and_takes_it_back_when_it_
     a, b = b"\xaa" * 32, b"\xbb" * 32
     await db.upsert_filter_peer("7.7.7.7", 12024, 0x44d, 70019, "/DigiByte:8.26.1/", int(time.time()), relay=True)
     c = cfg()
-    c.static_peers = [{"ip": "8.8.8.8", "port": 12024}, {"ip": "9.9.9.9", "port": 12024}]
+    c.static_peers = [{"ip": "8.8.8.8", "port": 12024}, {"ip": "9.9.9.9", "port": 12024}, {"ip": "1.0.0.1", "port": 12024}]
 
     async def cycle(header_of_7):
-        res = {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", a), "7.7.7.7": result("7.7.7.7", header_of_7)}
+        res = {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", a), "1.0.0.1": result("1.0.0.1", a),
+               "7.7.7.7": result("7.7.7.7", header_of_7)}
         for ip in res:
             await db.add_crawl_peers([(ip, 12024)])
         async def fake(ip, port, magic, timeout, reference=None, **kw):

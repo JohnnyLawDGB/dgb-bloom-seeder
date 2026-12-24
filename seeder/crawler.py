@@ -455,7 +455,6 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
     verified: set[tuple[str, int]] = set()
     decided = False
     authoritative = False
-    pins_backed = False
     proven: dict = {}
     if reference:
         proven = {}
@@ -466,14 +465,12 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
         agreed, authoritative = decide_headers(proven, reference.get("own_header"), pinned=static_set)
         decided = agreed is not None
         verified = agreed or set()
-        pin_best, pin_answered, _ = pinned_majority(proven, static_set)
-        pins_backed = authoritative or (pin_answered >= 2 and pin_best is not None)
-        if not decided and pin_answered >= 2 and pin_best is not None:
-            # A stalled cycle: keep known peers that still match the pinned majority fresh, so that /peers
-            # (which serves peers seen in the last api_max_age_hours) cannot be emptied by a stall.
+        if not decided:
+            # Undecided: take no side. Every known peer that proved an eligible header keeps its last_seen,
+            # so /peers (peers seen in the last api_max_age_hours) cannot be emptied by a stall.
             now = int(time.time())
             for k in known_filter:
-                if proven.get(k) == pin_best:
+                if proven.get(k) is not None:
                     await storage._db.execute("UPDATE peers SET last_seen = ? WHERE ip = ? AND port = ?", (now, k[0], k[1]))
             await storage._db.commit()
 
@@ -484,10 +481,11 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
             # Undecided (no node, or a contest) is like no answer at all: nobody is up or down. On a decision
             # that is not authoritative, a peer that proved a DIFFERENT header takes no failed attempt either:
             # only an authoritative decision may count that against it. Not answering always counts.
-            # The exemption is for plain crowd votes only; a decision backed by the pinned majority counts it.
-            # Judged on the header that passed the services and tip checks (proven), so laggards still count.
+            # A DIFFERENT header counts against a peer only on an authoritative decision (our node, or a full
+            # pinned quorum). Judged on the header that passed the services and tip checks (proven), so a
+            # lagging, silent or non-filter peer always counts.
             disagreed = proven.get((ip, port)) is not None and not is_verified
-            if decided and ((ip, port) in known_filter or is_verified) and (pins_backed or not disagreed):
+            if decided and ((ip, port) in known_filter or is_verified) and (authoritative or not disagreed):
                 await storage.record_attempt(ip, port, success=is_verified, ts=ts)
             if result is None:
                 continue

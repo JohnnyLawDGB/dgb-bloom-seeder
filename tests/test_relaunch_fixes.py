@@ -487,13 +487,13 @@ async def test_a_stall_does_not_empty_the_served_list(db):
 
 
 @pytest.mark.asyncio
-async def test_pinned_backed_decision_counts_a_disagreeing_or_lagging_peer(db):
+async def test_below_authority_a_different_header_is_not_counted_but_a_laggard_is(db):
     a, b = b"\xaa" * 32, b"\xbb" * 32
     for ip in ("7.7.7.7", "6.6.6.6"):
         await db.upsert_filter_peer(ip, 12024, 0x44d, 70019, "/DigiByte:8.26.1/", int(time.time()), relay=True)
     c = cfg()
     c.static_peers = [{"ip": ip, "port": 12024} for ip in ("8.8.8.8", "9.9.9.9", "1.0.0.1", "1.2.0.1", "1.3.0.1", "1.4.0.1", "1.5.0.1")]
-    res = {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", a),   # 2 of 7 pins: backed, not authoritative
+    res = {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", a),   # 2 of 7 pins: decided, not authoritative
            "1.0.0.1": None, "1.2.0.1": None, "1.3.0.1": None, "1.4.0.1": None, "1.5.0.1": None,
            "7.7.7.7": result("7.7.7.7", b), "6.6.6.6": result("6.6.6.6", a, start_height=1000 - 50)}
     for ip in res:
@@ -505,6 +505,33 @@ async def test_pinned_backed_decision_counts_a_disagreeing_or_lagging_peer(db):
     with patch("seeder.crawler.handshake_peer", new=AsyncMock(side_effect=fake)), \
          patch("seeder.crawler.node_reference", new=AsyncMock(return_value=REF)):
         await crawl_cycle(c, db)
+    got = {}
     for ip in ("7.7.7.7", "6.6.6.6"):
         cur = await db._db.execute("SELECT success FROM peer_attempts WHERE ip = ?", (ip,))
-        assert [r[0] for r in await cur.fetchall()] == [0], ip
+        got[ip] = [r[0] for r in await cur.fetchall()]
+    assert got == {"7.7.7.7": [], "6.6.6.6": [0]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pins", [[], ["8.8.8.8"], ["8.8.8.8", "9.9.9.9"]])   # no pin, one pin, split pins
+async def test_every_kind_of_stall_keeps_known_peers_fresh(db, pins):
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    old = int(time.time()) - 7 * 3600
+    for ip in ("8.8.8.8", "9.9.9.9"):
+        await db.upsert_filter_peer(ip, 12024, 0x44d, 70019, "/DigiByte:8.26.1/", old, relay=True)
+    c = cfg()
+    c.static_peers = [{"ip": ip, "port": 12024} for ip in pins]
+    res = {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", b)}       # a tie: undecided
+    for ip in res:
+        await db.add_crawl_peers([(ip, 12024)])
+
+    async def fake(ip, port, magic, timeout, reference=None, **kw):
+        return res[ip]
+
+    with patch("seeder.crawler.handshake_peer", new=AsyncMock(side_effect=fake)), \
+         patch("seeder.crawler.node_reference", new=AsyncMock(return_value=REF)):
+        await crawl_cycle(c, db)
+    cur = await db._db.execute("SELECT COUNT(*) FROM peers WHERE last_seen > ?", (old,))
+    assert (await cur.fetchone())[0] == 2
+    cur = await db._db.execute("SELECT COUNT(*) FROM peer_attempts")
+    assert (await cur.fetchone())[0] == 0

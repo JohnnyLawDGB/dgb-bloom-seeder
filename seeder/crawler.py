@@ -157,12 +157,13 @@ async def handshake_peer(
             pass
 
 
-def agreed_headers(proven: dict, own: bytes | None) -> set:
-    """Which peers proved the right filter header (relaunch review S1).
+def agreed_headers(proven: dict, own: bytes | None, pinned: frozenset | set = frozenset()) -> set | None:
+    """Which peers proved the right filter header (relaunch review S1), or None when it is not decided.
 
-    With our node's own header: exactly those that match it. Without one: those that match the
-    header most peers gave, only if at least two gave it and no other header was given as often.
-    One node alone, or a tie, proves nothing."""
+    With our node's own header: exactly those that match it (always decided). Without one: the
+    header with the most /16s, if it has at least two and twice any other answer, and, when a
+    pinned peer gave a header, one that a pinned peer gave. Anything else is undecided: one node
+    alone, a close contest, or fresh nodes outvoting every pinned one. Undecided is not "failed"."""
     if own is not None:
         return {k for k, h in proven.items() if h == own}
     # One vote per /16, so one operator with many addresses in one block counts once.
@@ -171,23 +172,32 @@ def agreed_headers(proven: dict, own: bytes | None) -> set:
         if h is not None:
             groups.setdefault(h, set()).add(".".join(ip.split(".")[:2]))
     if not groups:
-        return set()
+        return None
     ranked = sorted(((len(g), h) for h, g in groups.items()), reverse=True)
     best_votes, best = ranked[0]
     runner_up = ranked[1][0] if len(ranked) > 1 else 0
-    # At least two netgroups, and at least twice as many as any other answer: a close contest proves nothing.
     if best_votes < 2 or best_votes < 2 * runner_up:
         if runner_up:
-            log.warning("Filter headers disagree (%d vs %d netgroups): nobody verified this cycle", best_votes, runner_up)
-        return set()
+            log.warning("Filter headers disagree (%d vs %d netgroups): undecided this cycle", best_votes, runner_up)
+        return None
+    anchors = {h for k, h in proven.items() if k in pinned and h is not None}
+    if anchors and best not in anchors:
+        log.warning("The most common filter header is one no pinned peer gave: undecided this cycle")
+        return None
     return {k for k, h in proven.items() if h == best}
 
 
 async def purge_denied(config, storage):
-    """Remove every trace of a denied address (run at start)."""
+    """At start: remove every trace of a denied address, and every queued address we would refuse to
+    contact (not public, or another port without being pinned), so they cannot take crawl slots."""
     for ip in config.denied_peers:
         for table in ("peers", "all_peers", "peer_attempts", "peer_holds"):
             await storage._db.execute(f"DELETE FROM {table} WHERE ip = ?", (ip,))
+    static = {(p["ip"], p["port"]) for p in config.static_peers}
+    cur = await storage._db.execute("SELECT ip, port FROM all_peers")
+    for ip, port in [tuple(r) for r in await cur.fetchall()]:
+        if (ip, port) not in static and not gossip_peer_ok(ip, port, config.dgb_port):
+            await storage._db.execute("DELETE FROM all_peers WHERE ip = ? AND port = ?", (ip, port))
     await storage._db.commit()
 
 
@@ -357,8 +367,12 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
     # Checked where we connect, not only where addresses are parsed: only operator-pinned peers may use
     # another port; nothing denied, nothing that is not a public address (review 2026-12-24).
     denied = set(config.denied_peers)
-    peers = [(ip, port) for ip, port in peers
-             if ip not in denied and ((ip, port) in static_set or gossip_peer_ok(ip, port, config.dgb_port))]
+    allowed = lambda ip, port: ip not in denied and ((ip, port) in static_set or gossip_peer_ok(ip, port, config.dgb_port))
+    for ip, port in [p for p in peers if not allowed(*p)]:
+        # Never contacted, and deleted so it cannot keep taking a slot of the queue.
+        await storage._db.execute("DELETE FROM all_peers WHERE ip = ? AND port = ?", (ip, port))
+    await storage._db.commit()
+    peers = [p for p in peers if allowed(*p)]
 
     filter_found = 0
     total_checked = 0
@@ -382,27 +396,32 @@ async def crawl_cycle(config: Config, storage: Storage) -> dict:
     await asyncio.gather(*[check_peer(ip, port) for ip, port in peers])
 
     verified: set[tuple[str, int]] = set()
+    decided = False
     if reference:
         proven = {}
         for k, r in results.items():
             ok = (r is not None and r["services"] & NODE_COMPACT_FILTERS
                   and r.get("start_height", 0) >= reference["height"] - config.max_tip_lag)
             proven[k] = r.get("filter_header") if ok else None
-        verified = agreed_headers(proven, reference.get("own_header"))
+        agreed = agreed_headers(proven, reference.get("own_header"), pinned=static_set)
+        decided = agreed is not None
+        verified = agreed or set()
 
     ts = int(time.time())
     for (ip, port), result in results.items():
         try:
             is_verified = (ip, port) in verified
-            if reference and ((ip, port) in known_filter or is_verified):
+            # Undecided (no node, or a contest) is like no answer at all: nobody is up or down.
+            if decided and ((ip, port) in known_filter or is_verified):
                 await storage.record_attempt(ip, port, success=is_verified, ts=ts)
             if result is None:
                 continue
 
-            # A known peer that proved a DIFFERENT header than the agreed one leaves the list now.
+            # A known peer that proved a DIFFERENT header leaves the list at once only when our own
+            # node's header says so; on peer votes alone it just takes the failed attempt above.
             proven_header = result.get("filter_header")
-            if (verified and (ip, port) in known_filter and not is_verified
-                    and proven_header is not None):
+            if (reference and reference.get("own_header") is not None and (ip, port) in known_filter
+                    and not is_verified and proven_header is not None):
                 await storage.clear_validation(ip, port)
                 log.warning("FILTER DISPROVEN: %s:%d gave a header the others do not", ip, port)
 

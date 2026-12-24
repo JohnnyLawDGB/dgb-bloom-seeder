@@ -64,9 +64,9 @@ def test_agreement_without_own_index():
     got = {("1.1.1.1", 12024): a, ("2.2.2.2", 12024): a, ("3.3.3.3", 12024): b, ("4.4.4.4", 12024): None}
     assert agreed_headers(got, own=None) == {("1.1.1.1", 12024), ("2.2.2.2", 12024)}
     # one node alone proves nothing
-    assert agreed_headers({("1.1.1.1", 12024): a}, own=None) == set()
-    # a tie is not a majority
-    assert agreed_headers({("1.1.1.1", 12024): a, ("3.3.3.3", 12024): b}, own=None) == set()
+    assert agreed_headers({("1.1.1.1", 12024): a}, own=None) is None
+    # a tie is not a majority: undecided, not "everyone failed"
+    assert agreed_headers({("1.1.1.1", 12024): a, ("3.3.3.3", 12024): b}, own=None) is None
 
 
 def test_agreement_with_own_index_wins_over_a_majority():
@@ -238,11 +238,11 @@ def test_agreement_counts_one_vote_per_netgroup():
     got = {("5.5.0.1", 12024): b, ("5.5.0.2", 12024): b, ("5.5.0.3", 12024): b,
            ("1.1.1.1", 12024): a, ("2.2.2.2", 12024): a}
     assert agreed_headers(got, own=None) == {("1.1.1.1", 12024), ("2.2.2.2", 12024)}
-    # two nodes of one /16 alone are one vote: nothing proven
-    assert agreed_headers({("5.5.0.1", 12024): a, ("5.5.0.2", 12024): a}, own=None) == set()
-    # a close contest (2 netgroups against 1... no: against 2) proves nothing
+    # two nodes of one /16 alone are one vote: undecided
+    assert agreed_headers({("5.5.0.1", 12024): a, ("5.5.0.2", 12024): a}, own=None) is None
+    # a close contest proves nothing either way
     assert agreed_headers({("1.1.1.1", 12024): a, ("2.2.2.2", 12024): a,
-                           ("3.3.3.3", 12024): b, ("4.4.4.4", 12024): b}, own=None) == set()
+                           ("3.3.3.3", 12024): b, ("4.4.4.4", 12024): b}, own=None) is None
 
 
 def test_parse_version_drops_impossible_services():
@@ -259,14 +259,6 @@ async def test_one_bad_result_does_not_stop_the_others(db):
     bad["services"] = 2 ** 64 - 1          # as if a parser let it through
     v = await run_cycle(db, {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", a), "7.7.7.7": bad})
     assert {("8.8.8.8", 12024), ("9.9.9.9", 12024)} <= v
-
-
-@pytest.mark.asyncio
-async def test_a_known_peer_with_the_wrong_header_is_dropped_at_once(db):
-    a, b = b"\xaa" * 32, b"\xbb" * 32
-    await db.upsert_filter_peer("7.7.7.7", 12024, 0x44d, 70019, "/DigiByte:8.26.1/", int(time.time()), relay=True)
-    v = await run_cycle(db, {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", a), "7.7.7.7": result("7.7.7.7", b)})
-    assert ("7.7.7.7", 12024) not in v
 
 
 @pytest.mark.asyncio
@@ -325,3 +317,56 @@ async def test_netgroup_cap_does_not_underfill(db):
         assert len(ips) == 5 and sum(ip.startswith("5.5.") for ip in ips) == 2
     finally:
         await client.close()
+
+
+# ---------- second automated review (2026-12-24) ----------
+
+def test_pinned_peers_anchor_the_vote():
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    many_new = {(f"{i}.{i}.1.1", 12024): b for i in range(20, 30)}       # 10 fresh /16s say b
+    pinned = {("1.1.1.1", 12024): a, ("2.2.2.2", 12024): a}             # the pinned nodes say a
+    got = {**many_new, **pinned}
+    # outvoted but anchored: a header no pinned node gave cannot win; undecided
+    assert agreed_headers(got, own=None, pinned=set(pinned)) is None
+    # the pinned header wins when it also has the majority
+    got2 = {**pinned, ("3.3.3.3", 12024): a, ("9.9.9.9", 12024): b}
+    assert agreed_headers(got2, own=None, pinned=set(pinned)) == {("1.1.1.1", 12024), ("2.2.2.2", 12024), ("3.3.3.3", 12024)}
+
+
+@pytest.mark.asyncio
+async def test_undecided_cycle_records_nothing_and_drops_nobody(db):
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    await db.upsert_filter_peer("8.8.8.8", 12024, 0x44d, 70019, "/DigiByte:8.26.1/", int(time.time()), relay=True)
+    v = await run_cycle(db, {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", b)})
+    assert v == {("8.8.8.8", 12024)}
+    cur = await db._db.execute("SELECT COUNT(*) FROM peer_attempts")
+    assert (await cur.fetchone())[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_peer_votes_alone_never_clear_an_established_peer(db):
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    await db.upsert_filter_peer("7.7.7.7", 12024, 0x44d, 70019, "/DigiByte:8.26.1/", int(time.time()), relay=True)
+    v = await run_cycle(db, {"8.8.8.8": result("8.8.8.8", a), "9.9.9.9": result("9.9.9.9", a), "7.7.7.7": result("7.7.7.7", b)})
+    assert ("7.7.7.7", 12024) in v       # kept: only our own node's header may clear it
+    cur = await db._db.execute("SELECT success FROM peer_attempts WHERE ip='7.7.7.7'")
+    assert [r[0] for r in await cur.fetchall()] == [0]   # but it took a failed attempt
+
+
+@pytest.mark.asyncio
+async def test_our_own_header_clears_a_disproven_peer(db):
+    a, b = b"\xaa" * 32, b"\xbb" * 32
+    await db.upsert_filter_peer("7.7.7.7", 12024, 0x44d, 70019, "/DigiByte:8.26.1/", int(time.time()), relay=True)
+    v = await run_cycle(db, {"8.8.8.8": result("8.8.8.8", a), "7.7.7.7": result("7.7.7.7", b)}, ref={**REF, "own_header": a})
+    assert v == {("8.8.8.8", 12024)}
+
+
+@pytest.mark.asyncio
+async def test_ineligible_queue_rows_are_deleted(db):
+    from seeder.crawler import purge_denied
+    await db.add_crawl_peers([("172.20.0.1", 12024), ("8.8.8.8", 22), ("8.8.8.8", 12024), ("134.199.198.90", 12024)])
+    c = cfg()
+    c.denied_peers = ["134.199.198.90"]
+    await purge_denied(c, db)
+    cur = await db._db.execute("SELECT ip, port FROM all_peers ORDER BY ip")
+    assert [tuple(r) for r in await cur.fetchall()] == [("8.8.8.8", 12024)]
